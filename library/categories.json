@@ -20,6 +20,16 @@
       "pop",
       "whoosh",
       "alarm"
+    ],
+    "items:Text Animation/Simple": [
+      "Lines Slide Up",
+      "Overshoot Position Rotate Scale",
+      "Overshoot Scale",
+      "Overshoot Tracking",
+      "Scale Wave",
+      "Words Slide Right",
+      "Lines Slide Left",
+      "Words Slide Up"
     ]
   }
 }
