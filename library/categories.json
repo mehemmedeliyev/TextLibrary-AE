@@ -2,11 +2,13 @@
   "order": {
     "": [
       "Text Animation",
+      "Motion presets",
       "Sound Effect"
     ],
     "Text Animation": [
       "Simple",
-      "Complex"
+      "Complex",
+      "Elastic"
     ],
     "Sound Effect/whoosh": [],
     "Sound Effect": [
@@ -31,6 +33,18 @@
       "Words Slide Up",
       "Lines Slide Left",
       "Lines Slide Up"
+    ],
+    "items:Text Animation/Elastic": [
+      "elastic text",
+      "elastic text 2",
+      "elastic text 3",
+      "elastic text 4"
+    ],
+    "items:Motion presets": [
+      "elastic motion",
+      "elastic motion 2",
+      "elastic motion 3",
+      "elastic motion 4"
     ]
   }
 }
