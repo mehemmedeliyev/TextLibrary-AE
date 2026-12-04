@@ -10,6 +10,8 @@ TL.PREVIEW_MAX_SEC = 8;
 TL.PREVIEW_MAX_WIDTH = 480;
 TL.PRESET_COMP = "TL_PRESET";
 TL.PROJECT_FOLDER = "Text Library";
+// the extension folder (host.jsx is in <root>/jsx)
+try { TL.ROOT = File($.fileName).parent.parent.fsName; } catch (eRoot) {}
 
 /* ------------------------------------------------------------------ */
 /* JSON helpers (ExtendScript has no reliable JSON object)             */
@@ -117,16 +119,20 @@ TL.keyRange = function (group, acc) {
 /* ------------------------------------------------------------------ */
 
 TL.PREVIEW_TEXT = "LOREM IPSUM";
+TL.PREVIEW_FACE = "HelveticaNowDisplay-Bold"; // Simple previews are all drawn in this font
 
 /*
  * Swap every text layer of comp (and its precomps) to the preview text; returns an undo list.
- * white: also paint the text white (simple presets, so every preview looks the same).
+ * white: also paint the text white in Helvetica (simple presets, so every preview looks the same).
  */
 TL.loremDoc = function (d, white, keep) {
     if (!keep) d.text = TL.PREVIEW_TEXT;
     if (white) {
         try { d.applyFill = true; d.fillColor = [1, 1, 1]; } catch (eF) {}
         try { d.applyStroke = false; } catch (eS) {}
+        try { d.font = TL.PREVIEW_FACE; } catch (eT) {} // one typeface for every preview
+        // paragraph text: a wider font must not add line breaks - give the box room (only the preview)
+        try { if (d.boxText) { var bs = d.boxTextSize; d.boxTextSize = [bs[0] * 3, bs[1] * 3]; } } catch (eB) {}
     }
     return d;
 };
@@ -176,7 +182,7 @@ TL.restoreTexts = function (undo) {
 /* Render the preview PNGs of a preset comp into folder; returns the frame count. */
 TL.renderPreview = function (target, type, folder, keepText) {
     var start, end;
-    if (type === "simple") {
+    if (type === "simple" || type === "motion") {
         var l = target.layer(1);
         var r = TL.keyRange(l, { min: null, max: null });
         if (r.min === null) {
@@ -198,9 +204,15 @@ TL.renderPreview = function (target, type, folder, keepText) {
     target.resolutionFactor = [f, f];
     var undo = TL.loremTexts(target, type === "simple", null, null, keepText);
     var count = Math.max(1, Math.floor((end - start) * TL.PREVIEW_FPS));
-    var wrap = null, shot = target, hidden = null;
+    var wrap = null, shot = target, hidden = null, ball = null;
     try {
-        if (type === "simple") {
+        if (type === "motion") {
+            hidden = target.layer(1).enabled ? null : target.layer(1);
+            if (hidden) hidden.enabled = true;
+            ball = TL.motionPreviewComp(target);
+            ball.comp.resolutionFactor = [Math.max(1, Math.ceil(1920 / TL.PREVIEW_MAX_WIDTH)), Math.max(1, Math.ceil(1920 / TL.PREVIEW_MAX_WIDTH))];
+            shot = ball.comp;
+        } else if (type === "simple") {
             hidden = target.layer(1).enabled ? null : target.layer(1); // the layer may have been saved with its eye off
             if (hidden) hidden.enabled = true;
             wrap = TL.previewWrap(target, end - 1 / TL.PREVIEW_FPS);
@@ -213,6 +225,7 @@ TL.renderPreview = function (target, type, folder, keepText) {
         }
     } finally {
         try { if (wrap) wrap.remove(); } catch (eW) {}
+        try { if (ball) { ball.comp.remove(); ball.footage.remove(); } } catch (eB) {}
         try { if (hidden) hidden.enabled = false; } catch (eH) {}
         TL.restoreTexts(undo);
         target.resolutionFactor = oldRes;
@@ -299,10 +312,10 @@ TL.saveBegin = function (type, destPath) {
         if (!comp) return TL.err("No active composition. Open a composition in the timeline.");
 
         var srcLayer = null;
-        if (type === "simple") {
-            if (comp.selectedLayers.length !== 1) return TL.err("Select ONE animated text layer in the timeline.");
+        if (type === "simple" || type === "motion") {
+            if (comp.selectedLayers.length !== 1) return TL.err(type === "motion" ? "Select ONE animated layer in the timeline." : "Select ONE animated text layer in the timeline.");
             srcLayer = comp.selectedLayers[0];
-            if (!TL.isTextLayer(srcLayer)) return TL.err("The selected layer is not a text layer.");
+            if (type === "simple" && !TL.isTextLayer(srcLayer)) return TL.err("The selected layer is not a text layer.");
         }
 
         // The project must live on disk: we save it, store a reduced copy, and reopen it.
@@ -320,7 +333,7 @@ TL.saveBegin = function (type, destPath) {
         if (!framesFolder.exists) framesFolder.create();
 
         var target;
-        if (type === "simple") {
+        if (type === "simple" || type === "motion") {
             target = tempComp = proj.items.addComp(TL.PRESET_COMP, comp.width, comp.height, comp.pixelAspect, comp.duration, comp.frameRate);
             target.bgColor = [0, 0, 0];
             srcLayer.copyToComp(target);
@@ -610,6 +623,9 @@ TL.copyGroup = function (sg, dstLayer, dPath, ctx, opts) {
 
         var childKey;
         if (dg.propertyType === PropertyType.INDEXED_GROUP) {
+            // our controllers are shared: a second preset with the same one keeps the first (its expressions read it by name)
+            if (dg.matchName === "ADBE Effect Parade" && TL.pseudoByMatch(sp.matchName) && dg.property(sp.name) && dg.property(sp.name).matchName === sp.matchName) continue;
+            if (dg.matchName === "ADBE Effect Parade" && TL.pseudoByMatch(sp.matchName)) { try { TL.ensurePseudo(dg, TL.pseudoByMatch(sp.matchName)); } catch (eP) {} dg = TL.resolve(dstLayer, dPath); }
             if (!dg.canAddProperty(sp.matchName)) continue;
             if (opts.phase && sp.matchName === "ADBE Text Animator" && TL.animPhase(sp.name) && TL.animPhase(sp.name) !== opts.phase) continue;
             var added = dg.addProperty(sp.matchName);
@@ -686,9 +702,9 @@ TL.addTrMarker = function (layer, mode, ctx) {
 /* After Remove: drop TR markers no animator reads any more. */
 TL.cleanTrMarkers = function (layer) {
     try {
-        var uses = { "in": false, "out": false };
-        var an = layer.property("ADBE Text Properties").property("ADBE Text Animators");
-        for (var i = 1; i <= an.numProperties; i++) {
+        var uses = { "in": TL.expressionUses(layer, "'" + TL.TR_IN + "'"), "out": TL.expressionUses(layer, "'" + TL.TR_OUT + "'") };
+        var an = TL.isTextLayer(layer) ? layer.property("ADBE Text Properties").property("ADBE Text Animators") : null;
+        for (var i = 1; an && i <= an.numProperties; i++) {
             var ph = TL.animPhase(an.property(i).name);
             if (ph) uses[ph] = true;
         }
@@ -724,6 +740,12 @@ TL.copyLayerAnimation = function (src, dst, srcComp, mode, label) {
         record: { mode: mode, keys: [], fx: [] }
     };
     var warnings = [];
+    // a loop preset already on the layer (In before): Out only adds its marker
+    var loop = TL.loopController(src);
+    if (loop) {
+        if (mode === "out") ctx.trOut = Math.min(1, (dst.outPoint - dst.inPoint) / 2); else ctx.trIn = 0;
+        if (dst.property("ADBE Effect Parade").property(loop)) { TL.addTrMarker(dst, mode, ctx); return warnings; }
+    }
     // each part is copied on its own, so a failure in one (e.g. an effect) doesn't stop the keyframes
     var part = function (name, fn) {
         try { fn(); } catch (e) { warnings.push(name + ": " + e.toString()); }
@@ -750,9 +772,12 @@ TL.copyLayerAnimation = function (src, dst, srcComp, mode, label) {
     part("Masks", function () { TL.copyGroup(src.property("ADBE Mask Parade"), dst, ["ADBE Mask Parade"], ctx, {}); });
     // effects before transform: transform expressions often read effect sliders
     part("Effects", function () { TL.copyGroup(src.property("ADBE Effect Parade"), dst, ["ADBE Effect Parade"], ctx, {}); });
+    // the Motion direction / distance picked in the panel survives another In / Out
+    try { var kd = /var DIR=(-?[\d.e]+),DS=([\d.e]+)/.exec(dst.property("ADBE Transform Group").property("ADBE Position").expression || ""); if (kd) ctx.keepDir = kd[0]; } catch (eKD) {}
     part("Transform", function () {
         TL.copyGroup(src.property("ADBE Transform Group"), dst, ["ADBE Transform Group"], ctx, { animatedOnly: true, relative: true, record: true });
     });
+    if (!loop) part("Markers", function () { TL.motionWrap(dst, ctx); });
 
     // remember what was added to existing properties / effect stack, so Remove can undo it
     if (label && (ctx.record.keys.length || ctx.record.fx.length)) {
@@ -769,7 +794,7 @@ TL.copyLayerAnimation = function (src, dst, srcComp, mode, label) {
         TL.writeMark(dst, "TLA", data);
     }
 
-    if (TL.isTextLayer(dst)) TL.addTrMarker(dst, mode, ctx);
+    TL.addTrMarker(dst, mode, ctx);
     TL.expressionErrors(dst, dst.name, warnings);
     return warnings;
 };
@@ -972,7 +997,7 @@ TL.applySimple = function (aepPath, compName, mode, label) {
     if (!comp) return TL.err("No active composition.");
     var sel = comp.selectedLayers, targets = [], i;
     for (i = 0; i < sel.length; i++) targets.push(sel[i]);
-    if (!targets.length) return TL.err("Select text layers in the timeline to apply the animation.");
+    if (!targets.length) return TL.err("Select layers in the timeline to apply the animation.");
 
     app.beginUndoGroup("Text Library: Apply Animation");
     var imported = null;
@@ -986,8 +1011,10 @@ TL.applySimple = function (aepPath, compName, mode, label) {
 
         var applied = 0, skipped = 0, warnings = [];
         for (i = 0; i < targets.length; i++) {
-            if (!TL.isTextLayer(targets[i])) { skipped++; continue; }
-            warnings = warnings.concat(TL.copyLayerAnimation(src, targets[i], srcComp, mode === "out" ? "out" : "in", label || ""));
+            if (!TL.isTextLayer(targets[i]) && TL.isTextLayer(src)) { skipped++; continue; } // text animations need text layers
+            // "inout": In and Out in one go (one undo step)
+            var modes = mode === "inout" ? ["in", "out"] : [mode === "out" ? "out" : "in"];
+            for (var m = 0; m < modes.length; m++) warnings = warnings.concat(TL.copyLayerAnimation(src, targets[i], srcComp, modes[m], label || ""));
             applied++;
         }
         return TL.ok({ applied: applied, skipped: skipped, warnings: warnings });
@@ -1127,6 +1154,101 @@ TL.shiftPos = function (layer, dx, dy) {
     }
 };
 
+/* ------------------------------------------------------------------ */
+/* ALIGN - like AE's Align panel: one layer to the comp, 2+ to the selection */
+/* ------------------------------------------------------------------ */
+
+// a point of the layer (layer space) in comp space at time t: anchor, scale, rotation, position, parents (2D)
+TL.layerPointToComp = function (layer, pt, t) {
+    var x = pt[0], y = pt[1], L = layer;
+    while (L) {
+        var tr = L.property("ADBE Transform Group");
+        var a = tr.property("ADBE Anchor Point").valueAtTime(t, false);
+        var s = tr.property("ADBE Scale").valueAtTime(t, false);
+        var r = tr.property("ADBE Rotate Z").valueAtTime(t, false) * Math.PI / 180;
+        var p = tr.property("ADBE Position").valueAtTime(t, false);
+        var lx = (x - a[0]) * s[0] / 100, ly = (y - a[1]) * s[1] / 100;
+        x = p[0] + lx * Math.cos(r) - ly * Math.sin(r);
+        y = p[1] + lx * Math.sin(r) + ly * Math.cos(r);
+        L = L.parent;
+    }
+    return [x, y];
+};
+
+// what a move of (dx, dy) in comp space is in the space the layer's position lives in (its parent's)
+TL.compDeltaToParent = function (layer, dx, dy, t) {
+    var P = layer.parent;
+    if (!P) return [dx, dy];
+    var o = TL.layerPointToComp(P, [0, 0], t), ex = TL.layerPointToComp(P, [1, 0], t), ey = TL.layerPointToComp(P, [0, 1], t);
+    var ax = ex[0] - o[0], ay = ex[1] - o[1], bx = ey[0] - o[0], by = ey[1] - o[1], det = ax * by - bx * ay;
+    if (Math.abs(det) < 1e-9) return [dx, dy];
+    return [(dx * by - bx * dy) / det, (ax * dy - dx * ay) / det];
+};
+
+// bounds of what the layer shows, in comp space
+TL.layerBounds = function (layer, t) {
+    var r;
+    try { r = layer.sourceRectAtTime(t, false); } catch (e) { r = null; }
+    if (!r || (!r.width && !r.height)) {
+        if (!layer.source) return null;
+        r = { left: 0, top: 0, width: layer.source.width, height: layer.source.height };
+    }
+    var c = [[r.left, r.top], [r.left + r.width, r.top], [r.left, r.top + r.height], [r.left + r.width, r.top + r.height]];
+    var b = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity };
+    for (var i = 0; i < 4; i++) {
+        var p = TL.layerPointToComp(layer, c[i], t);
+        b.l = Math.min(b.l, p[0]); b.r = Math.max(b.r, p[0]); b.t = Math.min(b.t, p[1]); b.b = Math.max(b.b, p[1]);
+    }
+    return b;
+};
+
+// mode: left | hcenter | right | top | vcenter | bottom
+TL.alignLayers = function (mode) {
+    var comp = TL.activeComp();
+    if (!comp) return TL.err("No active composition.");
+    var sel = comp.selectedLayers, items = [], i;
+    for (i = 0; i < sel.length; i++) {
+        var L = sel[i];
+        if (L instanceof CameraLayer || L instanceof LightLayer) continue;
+        var b = TL.layerBounds(L, comp.time);
+        if (b) items.push({ L: L, b: b });
+    }
+    if (!items.length) return TL.err("Select the layers to align.");
+
+    // target: the comp for one layer, the bounds of all of them for more
+    var T = { l: 0, t: 0, r: comp.width, b: comp.height };
+    if (items.length > 1) {
+        T = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity };
+        for (i = 0; i < items.length; i++) {
+            T.l = Math.min(T.l, items[i].b.l); T.t = Math.min(T.t, items[i].b.t);
+            T.r = Math.max(T.r, items[i].b.r); T.b = Math.max(T.b, items[i].b.b);
+        }
+    }
+    app.beginUndoGroup("Text Library: Align " + mode);
+    try {
+        var moved = 0;
+        for (i = 0; i < items.length; i++) {
+            var it = items[i], bb = it.b, dx = 0, dy = 0;
+            if (mode === "left") dx = T.l - bb.l;
+            else if (mode === "right") dx = T.r - bb.r;
+            else if (mode === "hcenter") dx = (T.l + T.r) / 2 - (bb.l + bb.r) / 2;
+            else if (mode === "top") dy = T.t - bb.t;
+            else if (mode === "bottom") dy = T.b - bb.b;
+            else if (mode === "vcenter") dy = (T.t + T.b) / 2 - (bb.t + bb.b) / 2;
+            else return TL.err("Unknown alignment: " + mode);
+            if (Math.abs(dx) < 1e-3 && Math.abs(dy) < 1e-3) continue;
+            var d = TL.compDeltaToParent(it.L, dx, dy, comp.time);
+            TL.withUnlocked(it.L, function () { TL.shiftPos(it.L, d[0], d[1]); });
+            moved++;
+        }
+        return TL.ok({ count: items.length, moved: moved, target: items.length > 1 ? "selection" : "comp" });
+    } catch (e) {
+        return TL.errFromException(e);
+    } finally {
+        app.endUndoGroup();
+    }
+};
+
 TL.justName = function (v) {
     if (v === ParagraphJustification.LEFT_JUSTIFY) return "left";
     if (v === ParagraphJustification.CENTER_JUSTIFY) return "center";
@@ -1162,6 +1284,9 @@ TL.snapshot = function (layer) {
         if (s.justification === undefined) {
             try { s.justification = TL.justName(TL.currentDoc(layer).justification); TL.writeSnap(layer, s); } catch (eJ) {}
         }
+        if (s.fillColor === undefined) { // ...nor the fill colour
+            try { var fd = TL.currentDoc(layer); s.fillColor = fd.applyFill ? [fd.fillColor[0], fd.fillColor[1], fd.fillColor[2]] : null; TL.writeSnap(layer, s); } catch (eC) {}
+        }
         return s;
     }
     var doc = TL.currentDoc(layer), ref = TL.posRef(layer);
@@ -1171,6 +1296,7 @@ TL.snapshot = function (layer) {
     try { s.leading = doc.leading; } catch (e3) {}
     try { s.autoLeading = !!doc.autoLeading; } catch (e4) { s.autoLeading = false; }
     try { s.justification = TL.justName(doc.justification); } catch (e5) {}
+    try { if (doc.applyFill) s.fillColor = [doc.fillColor[0], doc.fillColor[1], doc.fillColor[2]]; } catch (e6) {}
     TL.writeSnap(layer, s);
     return s;
 };
@@ -1186,6 +1312,7 @@ TL.textState = function (comp, index) {
     try { item.autoLeading = !!doc.autoLeading; } catch (e3) { item.autoLeading = false; }
     try { item.leading = doc.leading; } catch (e4) {}
     try { item.justification = TL.justName(doc.justification); } catch (e5) {}
+    try { if (doc.applyFill) item.fillColor = [doc.fillColor[0], doc.fillColor[1], doc.fillColor[2]]; } catch (e6) {}
     item.x = Math.round((ref[0] - snap.px) * 10) / 10;
     item.y = Math.round((ref[1] - snap.py) * 10) / 10;
     return item;
@@ -1255,6 +1382,15 @@ TL.selectionKey = function () {
     }
 };
 
+/* The selected text layers of the active comp, for the editor that opens after In / Out in the library. */
+TL.selectedTexts = function () {
+    var comp = TL.activeComp();
+    if (!comp) return TL.err("No active composition.");
+    var out = [], sel = comp.selectedLayers;
+    for (var i = 0; i < sel.length; i++) if (TL.isTextLayer(sel[i])) out.push(TL.textState(comp, sel[i].index));
+    return TL.ok({ texts: out });
+};
+
 TL.getTexts = function () {
     try {
         var t = TL.selTarget();
@@ -1286,6 +1422,7 @@ TL.getTexts = function () {
 TL.applyDocProps = function (doc, props) {
     if (props.text !== undefined) doc.text = props.text;
     if (props.fontSize !== undefined) doc.fontSize = props.fontSize;
+    if (props.fillColor !== undefined) { doc.applyFill = true; doc.fillColor = props.fillColor; }
     if (props.tracking !== undefined) doc.tracking = props.tracking;
     if (props.justification !== undefined && TL.justValue(props.justification) !== null) {
         doc.justification = TL.justValue(props.justification);
@@ -1334,10 +1471,26 @@ TL.setTextProps = function (compId, layerIndex, props) {
         TL.snapshot(t.layer);
         if (props.move) TL.shiftPos(t.layer, props.move[0], props.move[1]);
         if (props.text !== undefined || props.fontSize !== undefined || props.tracking !== undefined ||
-            props.leading !== undefined || props.autoLeading !== undefined || props.justification !== undefined) {
+            props.leading !== undefined || props.autoLeading !== undefined || props.justification !== undefined ||
+            props.fillColor !== undefined) {
             TL.setDoc(t.layer, props);
         }
         return TL.ok({ state: TL.textState(t.comp, layerIndex), warning: TL.textWarnings(t.layer, t.comp) });
+    } catch (e) {
+        return TL.errFromException(e);
+    } finally {
+        app.endUndoGroup();
+    }
+};
+
+/* Delete a text layer from its comp (Edit list "Remove"); undo in AE brings it back */
+TL.deleteTextLayer = function (compId, layerIndex) {
+    app.beginUndoGroup("Text Library: Delete Text Layer");
+    try {
+        var t = TL.editLayer(compId, layerIndex), name = t.layer.name;
+        if (t.layer.locked) t.layer.locked = false;
+        t.layer.remove();
+        return TL.ok({ name: name });
     } catch (e) {
         return TL.errFromException(e);
     } finally {
@@ -1356,6 +1509,8 @@ TL.resetTextProp = function (compId, layerIndex, key) {
             TL.shiftPos(t.layer, key === "x" ? s.px - ref[0] : 0, key === "y" ? s.py - ref[1] : 0);
         } else if (key === "leading") {
             TL.setDoc(t.layer, s.autoLeading ? { autoLeading: true } : { leading: s.leading });
+        } else if (key === "fillColor") {
+            if (s.fillColor) TL.setDoc(t.layer, { fillColor: s.fillColor });
         } else if (key === "justification") {
             if (s.justification) TL.setDoc(t.layer, { justification: s.justification });
         } else if (key === "text" || key === "fontSize" || key === "tracking") {
@@ -1386,19 +1541,26 @@ TL.nextName = function (comp, base) {
     return base + " " + n;
 };
 
-TL.newLayer = function (type) {
+TL.newLayer = function (type, color) {
     var comp = TL.activeComp();
     if (!comp) return TL.err("No active composition.");
     var sel = comp.selectedLayers;
     var above = sel.length ? sel[0] : null;
 
-    // solid: made right away at the comp's size (AE's New Solid dialog remembers the last size instead),
-    // then AE's own Solid Settings dialog opens on it for the colour / name - Cancel keeps a white solid
+    // solid: color = [r, g, b] (0..1) from the panel's colour picker (without one, the system picker opens);
+    // made at the comp's size, above the selected layer
     if (type === "solid") {
+        var rgb = color && color.length >= 3 ? [color[0], color[1], color[2]] : null;
+        if (!rgb) {
+            var picked = $.colorPicker(TL.lastSolidColor === undefined ? 0xffffff : TL.lastSolidColor);
+            if (picked < 0) return TL.ok({ cancelled: true });
+            TL.lastSolidColor = picked;
+            rgb = [((picked >> 16) & 255) / 255, ((picked >> 8) & 255) / 255, (picked & 255) / 255];
+        }
         var L;
         app.beginUndoGroup("Text Library: New Solid");
         try {
-            L = comp.layers.addSolid([1, 1, 1], TL.nextName(comp, "White Solid"), comp.width, comp.height, comp.pixelAspect, comp.duration);
+            L = comp.layers.addSolid(rgb, TL.nextName(comp, "Solid"), comp.width, comp.height, comp.pixelAspect, comp.duration);
             if (above) L.moveBefore(above);
             for (var j = 1; j <= comp.numLayers; j++) comp.layer(j).selected = false;
             L.selected = true;
@@ -1407,9 +1569,6 @@ TL.newLayer = function (type) {
         } finally {
             app.endUndoGroup();
         }
-        comp.openInViewer(); // Layer > Solid Settings works on the selected layer of the comp in front
-        var cmd = app.findMenuCommandId("Solid Settings...");
-        if (cmd > 0) app.executeCommand(cmd);
         return TL.ok({ name: L.name });
     }
 
@@ -1603,6 +1762,316 @@ TL.setCompSize = function (compId, w, h) {
 };
 
 /* ------------------------------------------------------------------ */
+/* CROP PRECOMP - precompose the selected layers into a comp of their   */
+/* own size instead of the whole frame                                  */
+/* ------------------------------------------------------------------ */
+
+// part of the layer its Add masks leave visible (layer space), or the rect itself when they don't limit it
+TL.maskedRect = function (layer, r, t) {
+    var masks = layer.property("ADBE Mask Parade"), b = null;
+    if (!masks || !masks.numProperties) return r;
+    for (var i = 1; i <= masks.numProperties; i++) {
+        var m = masks.property(i);
+        if (m.maskMode === MaskMode.NONE || m.maskMode === MaskMode.SUBTRACT || m.maskMode === MaskMode.INTERSECT) continue;
+        if (m.maskMode !== MaskMode.ADD || m.inverted) return r;
+        var s = m.property("ADBE Mask Shape").valueAtTime(t, false), f = m.property("ADBE Mask Feather").valueAtTime(t, false);
+        var e = Math.max(0, m.property("ADBE Mask Offset").valueAtTime(t, false)) + Math.max(f[0], f[1]) / 2;
+        if (!b) b = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity };
+        for (var v = 0; v < s.vertices.length; v++) {
+            var p = s.vertices[v], pts = [p, [p[0] + s.inTangents[v][0], p[1] + s.inTangents[v][1]], [p[0] + s.outTangents[v][0], p[1] + s.outTangents[v][1]]];
+            for (var k = 0; k < 3; k++) {
+                b.l = Math.min(b.l, pts[k][0] - e); b.r = Math.max(b.r, pts[k][0] + e);
+                b.t = Math.min(b.t, pts[k][1] - e); b.b = Math.max(b.b, pts[k][1] + e);
+            }
+        }
+    }
+    if (!b) return r;
+    var l = Math.max(r.left, b.l), tp = Math.max(r.top, b.t);
+    return { left: l, top: tp, width: Math.max(0, Math.min(r.left + r.width, b.r) - l), height: Math.max(0, Math.min(r.top + r.height, b.b) - tp) };
+};
+
+// layer space -> comp space at time t as [a, b, c, d, x, y] (2D), every property read once.
+// fz {pick, t}: parents outside the picked layers count as they are at fz.t (their motion isn't the layers' own)
+TL.layerMatrix = function (layer, t, fz) {
+    var m = [1, 0, 0, 1, 0, 0], L = layer;
+    while (L) {
+        if (fz && !fz.pick[L.index]) t = fz.t;
+        var tr = L.property("ADBE Transform Group");
+        var a = tr.property("ADBE Anchor Point").valueAtTime(t, false), s = tr.property("ADBE Scale").valueAtTime(t, false);
+        var r = tr.property("ADBE Rotate Z").valueAtTime(t, false) * Math.PI / 180, p = tr.property("ADBE Position").valueAtTime(t, false);
+        var c = Math.cos(r), n = Math.sin(r), sx = s[0] / 100, sy = s[1] / 100;
+        var k = [c * sx, n * sx, -n * sy, c * sy, 0, 0];
+        k[4] = p[0] - a[0] * k[0] - a[1] * k[2];
+        k[5] = p[1] - a[0] * k[1] - a[1] * k[3];
+        m = [k[0] * m[0] + k[2] * m[1], k[1] * m[0] + k[3] * m[1], k[0] * m[2] + k[2] * m[3], k[1] * m[2] + k[3] * m[3],
+            k[0] * m[4] + k[2] * m[5] + k[4], k[1] * m[4] + k[3] * m[5] + k[5]];
+        L = L.parent;
+    }
+    return m;
+};
+
+// how far the strokes of a shape layer reach past its paths (half the widest one, with its group's scale)
+TL.strokeReach = function (group, t, k) {
+    var max = 0;
+    for (var i = 1; i <= group.numProperties; i++) {
+        var p = group.property(i);
+        if (!p.enabled) continue;
+        if (p.matchName === "ADBE Vector Graphic - Stroke" || p.matchName === "ADBE Vector Graphic - G-Stroke") {
+            if (p.property("ADBE Vector Stroke Opacity").valueAtTime(t, false) > 0) max = Math.max(max, p.property("ADBE Vector Stroke Width").valueAtTime(t, false) / 2 * k);
+        } else if (p.matchName === "ADBE Vector Group") {
+            var s = p.property("ADBE Vector Transform Group").property("ADBE Vector Scale").valueAtTime(t, false);
+            max = Math.max(max, TL.strokeReach(p.property("ADBE Vectors Group"), t, k * Math.max(Math.abs(s[0]), Math.abs(s[1])) / 100));
+        }
+    }
+    return max;
+};
+
+// what the layer shows at time t in comp space: masks and a track matte cut it; null = nothing
+TL.visibleBounds = function (layer, t, fz) {
+    var r;
+    try { r = layer.sourceRectAtTime(t, false); } catch (e) { r = null; }
+    if (!r) return null;
+    if (layer instanceof ShapeLayer) { // the rect is of the paths, without their strokes
+        var sr = TL.strokeReach(layer.property("ADBE Root Vectors Group"), t, 1);
+        r = { left: r.left - sr, top: r.top - sr, width: r.width + 2 * sr, height: r.height + 2 * sr };
+    }
+    r = TL.maskedRect(layer, r, t);
+    if (r.width <= 0 || r.height <= 0) return null;
+    var c = [[r.left, r.top], [r.left + r.width, r.top], [r.left, r.top + r.height], [r.left + r.width, r.top + r.height]];
+    var m = TL.layerMatrix(layer, t, fz), b = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity };
+    for (var i = 0; i < 4; i++) {
+        var x = m[0] * c[i][0] + m[2] * c[i][1] + m[4], y = m[1] * c[i][0] + m[3] * c[i][1] + m[5];
+        b.l = Math.min(b.l, x); b.r = Math.max(b.r, x); b.t = Math.min(b.t, y); b.b = Math.max(b.b, y);
+    }
+    var M = layer.trackMatteLayer, mt = layer.trackMatteType;
+    if (M && (mt === TrackMatteType.ALPHA || mt === TrackMatteType.LUMA)) {
+        var mb = TL.visibleBounds(M, t, fz);
+        if (!mb) return null;
+        b = { l: Math.max(b.l, mb.l), t: Math.max(b.t, mb.t), r: Math.min(b.r, mb.r), b: Math.min(b.b, mb.b) };
+        if (b.r <= b.l || b.b <= b.t) return null;
+    }
+    return b;
+};
+
+TL.unionBounds = function (a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    return { l: Math.min(a.l, b.l), t: Math.min(a.t, b.t), r: Math.max(a.r, b.r), b: Math.max(a.b, b.b) };
+};
+
+// union over the layers at time t (clamp: a layer that isn't there at t counts at its nearest frame)
+TL.boundsOf = function (layers, t, clamp, frame, fz) {
+    var b = null;
+    for (var i = 0; i < layers.length; i++) {
+        var L = layers[i], tt = t, i0 = Math.min(L.inPoint, L.outPoint), o0 = Math.max(L.inPoint, L.outPoint) - frame;
+        if (t < i0 || t > o0) {
+            if (!clamp) continue;
+            tt = Math.max(i0, Math.min(o0, t));
+        }
+        if (!clamp && L.property("ADBE Transform Group").property("ADBE Opacity").valueAtTime(tt, false) <= 0) continue;
+        b = TL.unionBounds(b, TL.visibleBounds(L, tt, fz));
+    }
+    return b;
+};
+
+// 3D layers are fine as long as they lie flat and no camera looks at them
+TL.isTilted = function (layer, t) {
+    if (!layer.threeDLayer) return false;
+    var tr = layer.property("ADBE Transform Group"), o = tr.property("ADBE Orientation").valueAtTime(t, false);
+    return Math.abs(tr.property("ADBE Position").valueAtTime(t, false)[2]) > 0.01 || Math.abs(tr.property("ADBE Anchor Point").valueAtTime(t, false)[2]) > 0.01 ||
+        Math.abs(tr.property("ADBE Rotate X").valueAtTime(t, false)) > 0.01 || Math.abs(tr.property("ADBE Rotate Y").valueAtTime(t, false)) > 0.01 ||
+        Math.abs(o[0]) > 0.01 || Math.abs(o[1]) > 0.01 || Math.abs(o[2]) > 0.01;
+};
+
+TL.hasPosExpr = function (layer) {
+    var list = TL.posProps(layer);
+    for (var i = 0; i < list.length; i++) if (list[i].p.expressionEnabled && list[i].p.expression !== "") return true;
+    return false;
+};
+
+// move everything in comp by (dx, dy): top-level layers only, children follow
+TL.shiftComp = function (comp, dx, dy, t) {
+    var plain = [], expr = [], i;
+    for (i = 1; i <= comp.numLayers; i++) {
+        var l = comp.layer(i);
+        if (l.parent || !l.hasVideo) continue;
+        if (TL.hasPosExpr(l)) expr.push({ l: l, p: TL.layerPointToComp(l, [0, 0], t) });
+        else plain.push(l);
+    }
+    var shift = function (l, x, y) { TL.withUnlocked(l, function () { TL.shiftPos(l, x, y); }); };
+    var moved = function (e) {
+        var p = TL.layerPointToComp(e.l, [0, 0], t);
+        return Math.abs(p[0] - e.p[0] - dx) < 0.5 && Math.abs(p[1] - e.p[1] - dy) < 0.5;
+    };
+    for (i = 0; i < plain.length; i++) shift(plain[i], dx, dy);
+    // position expressions: some follow the moved layers by themselves, some build on the value (the one under
+    // the expression is moved), the rest get a null
+    var raw = function (l, x, y) {
+        TL.withUnlocked(l, function () {
+            if (!TL.posProps(l)[0].p.numKeys && TL.posProps(l)[0].dim === -1) {
+                var pp = TL.posProps(l)[0].p, v = pp.valueAtTime(0, true);
+                v = v.slice(0); v[0] += x; v[1] += y;
+                pp.setValue(v);
+                return;
+            }
+            var list = TL.posProps(l);
+            for (var q = 0; q < list.length; q++) {
+                var pr = list[q].p, dim = list[q].dim, d = dim === 0 ? x : y;
+                if (dim === -1) TL.shiftVector(pr, x, y);
+                else if (pr.numKeys > 0) for (var k = 1; k <= pr.numKeys; k++) pr.setValueAtKey(k, pr.keyValue(k) + d);
+                else pr.setValue(pr.valueAtTime(0, true) + d);
+            }
+        });
+    };
+    var nul = null;
+    while (expr.length) {
+        var rest = [], done = false;
+        for (i = 0; i < expr.length; i++) {
+            if (moved(expr[i])) { done = true; continue; }
+            raw(expr[i].l, dx, dy);
+            if (moved(expr[i])) { done = true; continue; }
+            raw(expr[i].l, -dx, -dy);
+            rest.push(expr[i]);
+        }
+        expr = rest;
+        if (done || !expr.length) continue;
+        if (!nul) {
+            nul = comp.layers.addNull(comp.duration);
+            nul.name = "Crop offset";
+            nul.enabled = false;
+            nul.property("ADBE Transform Group").property("ADBE Anchor Point").setValue([0, 0]);
+            nul.property("ADBE Transform Group").property("ADBE Position").setValue([dx, dy]);
+            nul.moveToEnd();
+        }
+        // one at a time, bottom first: others may follow it
+        var el = expr.pop().l;
+        TL.withUnlocked(el, function () { el.setParentWithJump(nul); });
+    }
+    // the text editor's stored original positions move along
+    for (i = 1; i <= comp.numLayers; i++) {
+        var tl = comp.layer(i);
+        if (tl.parent || !TL.isTextLayer(tl)) continue;
+        var s = TL.readSnap(tl);
+        if (s) { s.px += dx; s.py += dy; TL.writeSnap(tl, s); }
+    }
+};
+
+// whole: size for the entire animation; otherwise for what is on screen at the current time
+TL.cropPrecomp = function (whole) {
+    var comp = TL.activeComp();
+    if (!comp) return TL.err("No active composition.");
+    var sel = comp.selectedLayers, t = comp.time, frame = comp.frameDuration, i, j, L;
+    if (!sel.length) return TL.err("Select the layers to precompose.");
+
+    // the selection, plus the track mattes it needs; in layer order
+    var pick = {}, queue = [];
+    for (i = 0; i < sel.length; i++) queue.push(sel[i]);
+    while (queue.length) {
+        L = queue.pop();
+        if (pick[L.index]) continue;
+        pick[L.index] = true;
+        if (L.trackMatteLayer) queue.push(L.trackMatteLayer);
+    }
+    var layers = [], hasCamera = false;
+    for (i = 1; i <= comp.numLayers; i++) {
+        L = comp.layer(i);
+        if (L instanceof CameraLayer && L.enabled) hasCamera = true;
+        if (pick[i]) layers.push(L);
+        else if (L.trackMatteLayer && pick[L.trackMatteLayer.index]) {
+            return TL.err("\"" + L.name + "\" uses \"" + L.trackMatteLayer.name + "\" as its track matte - select both.");
+        }
+    }
+
+    // the parent outside the selection they share, if any
+    var indices = [], outer = null, mixed = false, roots = 0;
+    for (i = 0; i < layers.length; i++) {
+        L = layers[i];
+        indices.push(L.index);
+        if (L.parent && pick[L.parent.index]) continue;
+        roots++;
+        if (roots === 1) outer = L.parent;
+        else if (outer !== L.parent) mixed = true;
+    }
+
+    // what decides the size: visible layers; nulls, adjustment layers, mattes don't
+    var shown = [], hidden = [], glow = false;
+    for (i = 0; i < layers.length; i++) {
+        L = layers[i];
+        if (L instanceof CameraLayer || L instanceof LightLayer) return TL.err("Cameras and lights can't be cropped - deselect them.");
+        if (L.threeDLayer && (hasCamera || TL.isTilted(L, t))) return TL.err("\"" + L.name + "\" is a 3D layer in depth - crop precomp works on flat layers.");
+        if (!L.hasVideo || L.nullLayer || L.adjustmentLayer || L.isTrackMatte) continue;
+        (L.enabled ? shown : hidden).push(L);
+        var fx = L.property("ADBE Effect Parade");
+        for (j = 1; fx && j <= fx.numProperties; j++) {
+            var ef = fx.property(j);
+            if (/^Progressive Blur/.test(ef.name)) return TL.err("\"" + L.name + "\" has Progressive Blur, which depends on the comp size - remove it, crop, then add it again.");
+            if (ef.enabled && /Glo|PEDG|Drop Shadow|Blur/.test(ef.matchName)) glow = true;
+        }
+    }
+    if (!shown.length) shown = hidden;
+    var now = TL.boundsOf(shown, t, true, frame), all = now, t0 = Infinity, t1 = -Infinity;
+    if (!now) return TL.err("The selected layers show nothing at the current time.");
+    for (i = 0; i < layers.length; i++) {
+        t0 = Math.min(t0, layers[i].inPoint, layers[i].outPoint);
+        t1 = Math.max(t1, layers[i].inPoint, layers[i].outPoint);
+    }
+    t0 = Math.max(0, t0);
+    t1 = Math.min(comp.duration, t1);
+    var steps = Math.max(1, Math.min(whole ? 120 : 16, Math.round((t1 - t0) / frame)));
+    for (i = 0; i < steps; i++) {
+        var ts = t0 + (t1 - t0) * i / steps;
+        all = TL.unionBounds(all, TL.boundsOf(shown, Math.round(ts / frame) * frame, false, frame, mixed ? null : { pick: pick, t: t }));
+    }
+    var leaves = all.l < now.l - 1 || all.t < now.t - 1 || all.r > now.r + 1 || all.b > now.b + 1;
+    var b = whole ? all : now;
+    var x = Math.floor(b.l + 0.01), y = Math.floor(b.t + 0.01);
+    var w = Math.max(4, Math.ceil(b.r - 0.01) - x), h = Math.max(4, Math.ceil(b.b - 0.01) - y);
+    if (w > 30000 || h > 30000) return TL.err("The layers are too large for one composition (" + w + " x " + h + ").");
+
+    var name = "";
+    for (i = 0; i < layers.length && !name; i++) if (TL.isTextLayer(layers[i])) name = layers[i].name;
+    name = (name || layers[0].name).replace(/[\r\n\u0003]+/g, " ").substr(0, 50) + " Precomp";
+    var base = name, n = 2;
+    for (i = 1; i <= app.project.numItems; i++) if (app.project.item(i).name === name) { name = base + " " + n++; i = 0; }
+
+    app.beginUndoGroup("Text Library: Crop Precomp");
+    try {
+        // links across the edge of the selection: layers inside let go of an outside parent (the precomp takes it
+        // over when they share one), layers outside that hung on an inside one hang on the precomp
+        var children = [];
+        for (i = 1; i <= comp.numLayers; i++) {
+            L = comp.layer(i);
+            if (!pick[i] && L.parent && pick[L.parent.index]) children.push(L);
+        }
+        var free = function (l) { TL.withUnlocked(l, function () { l.parent = null; }); };
+        for (i = 0; i < layers.length; i++) if (layers[i].parent && !pick[layers[i].parent.index]) free(layers[i]);
+        for (i = 0; i < children.length; i++) free(children[i]);
+
+        var pre = comp.layers.precompose(indices, name, true);
+        var P = null;
+        for (i = 1; i <= comp.numLayers && !P; i++) if (comp.layer(i).source && comp.layer(i).source.id === pre.id) P = comp.layer(i);
+
+        pre.width = w;
+        pre.height = h;
+        TL.shiftComp(pre, -x, -y, t);
+
+        var tr = P.property("ADBE Transform Group");
+        tr.property("ADBE Anchor Point").setValue([w / 2, h / 2]);
+        tr.property("ADBE Position").setValue([x + w / 2, y + h / 2]);
+        if (t1 > t0) { P.inPoint = t0; P.outPoint = t1; }
+        if (outer && !mixed) P.parent = outer;
+        for (i = 0; i < children.length; i++) (function (c) { TL.withUnlocked(c, function () { c.parent = P; }); })(children[i]);
+        for (i = 1; i <= comp.numLayers; i++) comp.layer(i).selected = false;
+        P.selected = true;
+        return TL.ok({ name: name, width: w, height: h, layers: indices.length, leaves: leaves && !whole, glow: glow });
+    } catch (e) {
+        return TL.errFromException(e);
+    } finally {
+        app.endUndoGroup();
+    }
+};
+
+/* ------------------------------------------------------------------ */
 /* DEEP COPY - fully independent duplicate of the selected precomp      */
 /* ------------------------------------------------------------------ */
 
@@ -1785,19 +2254,35 @@ TL.setAnchor = function (fx, fy) {
 
 /* ---------- Elastic / Bounce expressions ---------- */
 
-/* Slider controls added to the layer - the expressions read them, so the motion can be tuned in Effect Controls. */
-TL.MOTION_SLIDERS = {
-    elastic: [["Elastic Amplitude", 6], ["Elastic Frequency", 3], ["Elastic Decay", 6]],
-    bounce: [["Bounce Elasticity", 55], ["Bounce Gravity", 5000], ["Bounce Max Bounces", 6]]
+/*
+ * One controller effect per kind on the layer; the expressions read it, so the motion is tuned live in
+ * Effect Controls. The controllers are our own pseudo effects, described here and registered on first use.
+ * Parameters: [name, default, slider min, slider max]; a boolean default is a checkbox.
+ */
+TL.MOTION_FX = {
+    elastic: { name: "Elastic Controller", match: "Pseudo/TL Elastic", params: [["Amplitude", 20, 0, 100], ["Frequency", 40, 0, 100], ["Decay", 60, 0, 100]] },
+    bounce: { name: "Bounce Controller", match: "Pseudo/TL Bounce", params: [["Amplitude", 50, 0, 100], ["Gravity", 15, 0, 100], ["Max Jumps", 5, 0, 20], ["Jump In/Out", false]] },
+    // loops of the Motion presets
+    jump: { name: "Jump Controller", match: "Pseudo/TL Jump", params: [["Intensity", 100, 0, 200], ["Range X", 0, -1000, 1000], ["Range Y", -400, -1000, 1000],
+        ["X Frequency", 10, 0, 50], ["Y Frequency", 10, 0, 50], ["X Time Offset", 0, -10, 10], ["Y Time Offset", 0, -10, 10],
+        ["Size Range X", 30, -100, 100], ["Size Range Y", -30, -100, 100], ["Size Frequency", 10, 0, 50], ["Size Time Offset", 1, -10, 10]] },
+    swing: { name: "Swing Controller", match: "Pseudo/TL Swing", params: [["Intensity", 100, 0, 200], ["Range X", 100, -1000, 1000], ["Range Y", -200, -1000, 1000],
+        ["X Frequency", 15, 0, 50], ["Y Frequency", 15, 0, 50], ["X Time Offset", 0, -10, 10], ["Y Time Offset", 0, -10, 10],
+        ["Angle", -20, -180, 180], ["Angle Frequency", 15, 0, 50], ["Angle Time Offset", 0, -10, 10]] }
+};
+
+/* Separate sliders of the older versions - dropped when a property is switched to the controller. */
+TL.MOTION_OLD = {
+    elastic: ["Elastic Amplitude", "Elastic Frequency", "Elastic Decay"],
+    bounce: ["Bounce Elasticity", "Bounce Gravity", "Bounce Max Bounces"]
 };
 
 TL.EXPR = {
     elastic: [
         "// Text Library - Elastic",
-        "// Tune it in Effect Controls: Elastic Amplitude / Frequency / Decay",
-        "var amp = effect(\"Elastic Amplitude\")(1) / 100;",
-        "var freq = effect(\"Elastic Frequency\")(1);",
-        "var decay = effect(\"Elastic Decay\")(1);",
+        "// Tune it in Effect Controls: Elastic Controller",
+        "var fx = effect(\"Elastic Controller\");",
+        "var amp = fx(1) / 200, freq = fx(2) / 30, decay = fx(3) / 10;",
         "var out = value;",
         "if (numKeys > 1) {",
         "  var k = nearestKey(time).index;",
@@ -1812,10 +2297,9 @@ TL.EXPR = {
     ].join("\n"),
     bounce: [
         "// Text Library - Bounce",
-        "// Tune it in Effect Controls: Bounce Elasticity / Gravity / Max Bounces",
-        "var e = effect(\"Bounce Elasticity\")(1) / 100;",
-        "var g = Math.max(1, effect(\"Bounce Gravity\")(1));",
-        "var nMax = Math.round(effect(\"Bounce Max Bounces\")(1));",
+        "// Tune it in Effect Controls: Bounce Controller (Jump In/Out: past the last key instead of back)",
+        "var fx = effect(\"Bounce Controller\");",
+        "var e = fx(1) / 200, g = Math.max(1, fx(2) * 150), nMax = fx(3).value, dir = fx(4).value == 1 ? -1 : 1;",
         "var out = value;",
         "if (numKeys > 1) {",
         "  var k = nearestKey(time).index;",
@@ -1827,7 +2311,7 @@ TL.EXPR = {
         "      var u = (v instanceof Array) ? normalize(v) : (v < 0 ? -1 : 1);",
         "      var t = time - key(k).time, segDur = 2 * vl / g, tCur = 0, tNext = segDur, n = 1;",
         "      while (tNext < t && n <= nMax) { vl *= e; segDur *= e; tCur = tNext; tNext += segDur; n++; }",
-        "      if (n <= nMax) { var d = t - tCur; out = value + u * d * (vl - g * d / 2); }",
+        "      if (n <= nMax) { var d = t - tCur; out = value + u * (dir * d * (vl - g * d / 2)); }",
         "    }",
         "  }",
         "}",
@@ -1835,7 +2319,108 @@ TL.EXPR = {
     ].join("\n")
 };
 
-/* Applies to the selected keyframed properties; if none are selected, to every keyframed transform property of the selected layers. */
+/* An animation preset (.ffx, RIFX chunks) holding only the controller - the way to define a pseudo effect. */
+TL.pseudoPreset = function (def) {
+    function rep(s, n) { var o = ""; while (n-- > 0) o += s; return o; }
+    function hex(h) { var o = ""; for (var i = 0; i < h.length; i += 2) o += String.fromCharCode(parseInt(h.substr(i, 2), 16)); return o; }
+    function u32(n) { return String.fromCharCode(Math.floor(n / 16777216) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255); }
+    function pad(s, n) { return s + rep("\0", n - s.length); }
+    // IEEE numbers: the bits as a number (high word . low word for doubles)
+    function ieee(x, eBits, mHi) {
+        if (!x) return 0;
+        if (x < 0) return Math.pow(2, mHi + eBits) + ieee(-x, eBits, mHi);
+        var e = Math.floor(Math.log(x) / Math.LN2 + 1e-12);
+        return ((e + (1 << (eBits - 1)) - 1) * Math.pow(2, mHi)) + (x / Math.pow(2, e) - 1) * Math.pow(2, mHi);
+    }
+    function f64(x) { var h = ieee(x, 11, 20); return u32(Math.floor(h)) + u32(Math.round((h - Math.floor(h)) * 4294967296)); }
+    function f32(x) { return u32(Math.round(ieee(x, 8, 23))); }
+    function chunk(id, d) { return id + u32(d.length) + d + (d.length % 2 ? "\0" : ""); }
+    function list(id, d) { return chunk("LIST", id + d); }
+    function str(id, s) { var d = "Utf8" + u32(s.length) + s; return chunk(id, d + (d.length % 2 ? "\0" : "")); }
+    function mn(s) { return chunk("tdmn", pad(s, 40)); }
+    function path(steps) { // [index, match name]
+        var o = chunk("tdot", u32(0xFFFFFFFF)) + chunk("tdpl", u32(steps.length));
+        for (var i = 0; i < steps.length; i++) o += list("tdsi", chunk("tdix", hex(steps[i][0])) + mn(steps[i][1]));
+        return list("tdsp", o);
+    }
+    function pard(type, name, body) { return chunk("pard", pad(rep("\0", 12) + u32(type) + pad(name, 32) + body, 148)); }
+    var ONE = "3ff0000000000000", PRE = "db99000100010000", MID = "000064003f1a36e2eb1c432d" + ONE + ONE + ONE + ONE;
+    function tdb4(kind, tail) { return chunk("tdb4", pad(hex(PRE + kind + MID + tail), 124)); }
+    var SLIDER = tdb4("ffffffff", "0000000809000000");
+    function value(name, meta, v, more) { return list("tdbs", chunk("tdsb", u32(1)) + str("tdsn", name) + meta + chunk("cdat", pad(f64(v), 40)) + (more || "")); }
+    var DEF_NAME = "-_0_/-", END = mn("ADBE Group End");
+
+    var n = def.params.length;
+    var pars = mn(def.match + "-0000") + pard(0, "", u32(2)), vals = mn(def.match + "-0000") +
+        list("tdbs", chunk("tdsb", u32(3)) + str("tdsn", "") + tdb4("00010000", "0000000404000000" + "0000000000000000" + "80000000") + chunk("cdat", rep("\0", 40)) + chunk("tdpi", u32(0)) + chunk("tdps", u32(0)));
+    for (var i = 0; i < n; i++) {
+        var p = def.params[i], id = mn(def.match + "-" + ("000" + (i + 1)).slice(-4));
+        if (typeof p[1] === "boolean") {
+            pars += id + pard(4, p[0], "") + str("pdnm", "");
+            vals += id + value(p[0], tdb4("00010004", "0000000404000000"), p[1] ? 1 : 0);
+        } else {
+            // value, valid range, slider range, default, 1 decimal
+            var lo = p[2] < 0 ? -10000 : 0;
+            pars += id + pard(10, p[0], rep("\0", 8) + f64(p[1]) + rep("\0", 40) + f32(lo) + f32(10000) + f32(p[2]) + f32(p[3]) + f32(p[1]) + hex("00010000"));
+            vals += id + value(p[0], SLIDER, p[1], chunk("tdum", f64(p[2])) + chunk("tduM", f64(p[3])));
+        }
+    }
+    pars += mn("ADBE Effect Built In Params") + pard(9, "", "");
+    vals += mn("ADBE Effect Built In Params") + list("tdgp", chunk("tdsb", u32(1)) + str("tdsn", DEF_NAME) +
+        mn("ADBE Effect Mask Parade") + list("tdgp", chunk("tdsb", u32(1)) + str("tdsn", DEF_NAME) + END) +
+        mn("ADBE Effect Mask Opacity") + value(DEF_NAME, SLIDER, 100, chunk("tdum", f64(0)) + chunk("tduM", f64(100))) +
+        mn("ADBE Force CPU GPU") + value(DEF_NAME, tdb4("00020004", "0000000404000000"), 1) + END) + END;
+
+    var beso = chunk("beso", hex("0000000100000001000000000000640000190000000000040001000107800438" + ONE + ONE + "00000000ffffffff"));
+    var data = chunk("head", hex("000000030000005d0000002b00000000")) + list("besc", beso +
+        path([["ffffffff", "ADBE Effect Parade"], ["00000000", def.match]]) + str("tdsn", def.name) +
+        path([["ffffffff", "ADBE End of path sentinel"]]) +
+        list("sspc", str("fnam", def.name) + list("parT", chunk("parn", u32(n + 2)) + pars) +
+            list("tdgp", chunk("tdsb", u32(1)) + str("tdsn", def.name) + vals) + chunk("pgui", rep("\0", 16))));
+    return "RIFX" + u32(data.length + 4) + "FaFX" + data;
+};
+
+/* Adds a controller to a layer. AE learns the pseudo effect from the preset, on a throw-away comp. */
+TL.ensurePseudo = function (fxGroup, def) {
+    if (!fxGroup.canAddProperty(def.match)) {
+        var f = new File(Folder.temp.fsName + "/textlibrary_" + def.name.replace(/\W/g, "") + ".ffx"), tmp = null;
+        f.encoding = "BINARY";
+        if (!f.open("w")) throw new Error("Cannot write " + f.fsName);
+        f.write(TL.pseudoPreset(def));
+        f.close();
+        try {
+            tmp = app.project.items.addComp("TL_TMP", 100, 100, 1, 1, 25);
+            tmp.layers.addShape().applyPreset(f);
+        } finally {
+            if (tmp) tmp.remove();
+            f.remove();
+        }
+    }
+};
+TL.pseudoByMatch = function (match) {
+    for (var k in TL.MOTION_FX) if (TL.MOTION_FX.hasOwnProperty(k) && TL.MOTION_FX[k].match === match) return TL.MOTION_FX[k];
+    return null;
+};
+TL.addController = function (layer, def) {
+    var fxGroup = layer.property("ADBE Effect Parade");
+    TL.ensurePseudo(fxGroup, def);
+    var fx = fxGroup.addProperty(def.match);
+    fx.name = def.name;
+    return fx;
+};
+
+/* Does any expression on the layer mention the text? */
+TL.expressionUses = function (group, text) {
+    for (var i = 1; i <= group.numProperties; i++) {
+        var p = group.property(i);
+        if (p.propertyType !== PropertyType.PROPERTY) { if (TL.expressionUses(p, text)) return true; continue; }
+        if (p.canSetExpression && p.expression && p.expression.indexOf(text) >= 0) return true;
+    }
+    return false;
+};
+
+/* Applies to the selected keyframed properties; if none are selected, to every keyframed
+ * transform property of the selected layers except Opacity. */
 TL.addMotionExpression = function (kind) {
     var comp = TL.activeComp();
     if (!comp) return TL.err("No active composition.");
@@ -1855,7 +2440,7 @@ TL.addMotionExpression = function (kind) {
             if (!tr) continue;
             for (var j = 1; j <= tr.numProperties; j++) {
                 p = tr.property(j);
-                if (p && p.propertyType === PropertyType.PROPERTY && p.canSetExpression && p.numKeys > 1) targets.push(p);
+                if (p && p.matchName !== "ADBE Opacity" && p.propertyType === PropertyType.PROPERTY && p.canSetExpression && p.numKeys > 1) targets.push(p);
             }
         }
     }
@@ -1871,18 +2456,13 @@ TL.addMotionExpression = function (kind) {
 
     app.beginUndoGroup("Text Library: " + kind);
     try {
-        var sliders = TL.MOTION_SLIDERS[kind], done = {};
+        var def = TL.MOTION_FX[kind], done = {}, touched = [];
         for (i = 0; i < refs.length; i++) {
             var layer = refs[i].layer;
             if (done[layer.index]) continue;
             done[layer.index] = true;
-            for (var s = 0; s < sliders.length; s++) {
-                var fxGroup = layer.property("ADBE Effect Parade");
-                if (fxGroup.property(sliders[s][0])) continue; // already there - keep the user's values
-                var fx = fxGroup.addProperty("ADBE Slider Control");
-                fx.name = sliders[s][0];
-                fx.property(1).setValue(sliders[s][1]);
-            }
+            touched.push(layer);
+            if (!layer.property("ADBE Effect Parade").property(def.name)) TL.addController(layer, def); // already there - keep the user's values
         }
         var count = 0;
         for (i = 0; i < refs.length; i++) {
@@ -1892,12 +2472,219 @@ TL.addMotionExpression = function (kind) {
             prop.expressionEnabled = true;
             count++;
         }
+        for (i = 0; i < touched.length; i++) {
+            var old = TL.MOTION_OLD[kind], parade = touched[i].property("ADBE Effect Parade");
+            for (var o = 0; o < old.length; o++) {
+                if (parade.property(old[o]) && !TL.expressionUses(touched[i], "\"" + old[o] + "\"")) parade.property(old[o]).remove();
+            }
+        }
         return TL.ok({ count: count });
     } catch (e) {
         return TL.errFromException(e);
     } finally {
         app.endUndoGroup();
     }
+};
+
+
+/* ---------- Motion presets: TR In / TR Out markers on keyframed transforms, loop controllers ---------- */
+
+/*
+ * Keyframed transform properties of a preset get a wrapper expression: dragging the "TR In" marker
+ * slows down / speeds up the In part, "TR Out" the Out part. Out is the In played backwards - an
+ * Elastic wobble too (it comes before the Out keys, as the mirror of the one after the In keys).
+ * Key times are baked relative to the layer start, so moving the layer in time keeps them right.
+ */
+TL.MOTION_TAG = "// Text Library - Motion";
+TL.LOOP_TAG = "// Text Library - Loop";
+TL.TR_FN2 = "function tlMk(n,d){var m=thisLayer.marker;for(var i=1;i<=m.numKeys;i++)if(m.key(i).comment==n)return m.key(i).time;return d;}";
+
+TL.motionExpr = function (r, elastic, dir) {
+    function n(v) { return String(Math.round(v * 1e9) / 1e9); }
+    // Position only: DIR = the side it comes from / goes to (deg, screen: 0 right, 90 bottom; -999 = as saved),
+    // DS = distance %, NI / NO = the side the saved In / Out move uses
+    var dirLines = !dir ? [] : [
+        "var DIR=" + n(dir.d) + ",DS=" + n(dir.ds) + ",NI=" + n(dir.ni) + ",NO=" + n(dir.no) + ";",
+        "if((inPh?HI:HO)&&(DIR>-998||DS!=100)){var rs=valueAtTime(inPh?aI:bO),na=inPh?NI:NO,an=(DIR>-998?DIR-na:0)*Math.PI/180,",
+        "  dx=(out[0]-rs[0])*DS/100,dy=(out[1]-rs[1])*DS/100,px=rs[0]+dx*Math.cos(an)-dy*Math.sin(an),py=rs[1]+dx*Math.sin(an)+dy*Math.cos(an);",
+        "  out=out.length>2?[px,py,out[2]]:[px,py];}"
+    ];
+    return [
+        TL.MOTION_TAG + ": drag the TR In / TR Out markers to make it slower or faster",
+        "var st=thisLayer.startTime, A0=st+" + n(r.a0) + ", A1=st+" + n(r.a1) + ", B0=st+" + n(r.b0) + ", B1=st+" + n(r.b1) +
+            ", HI=" + (r.hasIn ? 1 : 0) + ", HO=" + (r.hasOut ? 1 : 0) + ", EL=" + (elastic ? 1 : 0) + ";",
+        TL.TR_FN2,
+        // keys the user adds after the In (or before the Out) keep their own timeline times and get their own wobble
+        "var mid=(HI&&HO)?(A1+B0)/2:(HI?1e10:-1e10), inPh=time<mid, tt=time, rI=0, rO=0, e=A1, s=B0;",
+        "function tlAfter(t){for(var i=1;i<=numKeys;i++)if(key(i).time>t+1e-4)return key(i).time;return 1e10;}",
+        "function tlBefore(t){for(var i=numKeys;i>=1;i--)if(key(i).time<t-1e-4)return key(i).time;return -1e10;}",
+        "if(inPh&&HI&&A1>A0){e=tlMk('" + TL.TR_IN + "',A1);if(e>A0+0.001&&Math.abs(e-A1)>1e-4){rI=1;",
+        "  if(time<=e)tt=A0+(time-A0)*(A1-A0)/(e-A0);",
+        "  else{var n1=Math.min(tlAfter(A1),mid);tt=n1>=1e9?A1+(time-e):((n1>e&&time<n1)?A1+(time-e)*(n1-A1)/(n1-e):time);}}}",
+        "if(!inPh&&HO&&B1>B0){s=tlMk('" + TL.TR_OUT + "',B0);if(s<B1-0.001&&Math.abs(s-B0)>1e-4){rO=1;",
+        "  if(time>=s)tt=B1-(B1-time)*(B1-B0)/(B1-s);",
+        "  else{var p0=Math.max(tlBefore(B0),mid);tt=p0<=-1e9?B0-(s-time):((p0<s&&time>p0)?p0+(time-p0)*(B0-p0)/(s-p0):time);}}}",
+        "function tlR(kt){if(rI&&kt<=A1+1e-4)return A0+(kt-A0)*(e-A0)/(A1-A0);if(rO&&kt>=B0-1e-4)return B1-(B1-kt)*(B1-s)/(B1-B0);return kt;}",
+        "var out=valueAtTime(tt);",
+        // this property's own last In key / first Out key (another property's keys may end a frame later)
+        "var aI=A1,bO=B0,q,kq,fO=0;for(q=1;q<=numKeys;q++){kq=key(q).time;if(kq<mid){if(kq<=A1+1e-4)aI=kq;}else if(!fO&&kq>=B0-1e-4){bO=kq;fO=1;}}",
+        "if(EL&&numKeys>1){",
+        "  var fx=effect(\"Elastic Controller\"),amp=fx(1)/200,fr=fx(2)/30,dc=fx(3)/10,fd=thisComp.frameDuration/10,k=0,i,t;",
+        // wobble after the last In key and after every key the user added (not inside the In / Out moves)
+        "  for(i=1;i<=numKeys;i++)if(key(i).time<=tt+1e-6)k=i;",
+        "  if(k>0){var kt=key(k).time;if(!(HI&&kt<aI-1e-4)&&!(HO&&kt>bO-1e-4)){t=time-tlR(kt);if(rI&&kt<=A1+1e-4)t*=(A1-A0)/(e-A0);if(t>0)out=out+velocityAtTime(kt-fd)*amp*Math.sin(fr*t*2*Math.PI)/Math.exp(dc*t);}}",
+        // the Out is the In played backwards: the wobble comes before its first key
+        "  if(HO&&!inPh){t=tlR(bO)-time;if(rO)t*=(B1-B0)/(B1-s);if(t>0)out=out-velocityAtTime(bO+fd)*amp*Math.sin(fr*t*2*Math.PI)/Math.exp(dc*t);}",
+        "}"
+    ].concat(dirLines, ["out;"]).join("\n");
+};
+
+/* Loops (Jump / Swing): no keyframes, they run from the TR In marker and settle at the TR Out marker. */
+TL.loopExpr = function (ctrl, body) {
+    return [
+        TL.LOOP_TAG + ": runs from the TR In marker, stops at the TR Out marker (drag them). Tune it in " + ctrl,
+        TL.TR_FN2,
+        "var fx=effect(\"" + ctrl + "\"), s=tlMk('" + TL.TR_IN + "',inPoint), e=tlMk('" + TL.TR_OUT + "',outPoint+1);",
+        "var t=time-s, k=fx(1)/100*Math.max(0,Math.min(1,(e-time)/0.3)), out=value;",
+        "if(time>=s&&k>0){" + body + "}",
+        "out;"
+    ].join("\n");
+};
+TL.LOOP_POS = "out=value+[fx(2)*k*Math.sin(t*fx(4)+fx(6)),fx(3)*k*Math.abs(Math.cos(t*fx(5)+fx(7)))];";
+TL.LOOP_EXPR = {
+    jump: {
+        "ADBE Position": TL.loopExpr("Jump Controller", TL.LOOP_POS),
+        "ADBE Scale": TL.loopExpr("Jump Controller", "var c=Math.abs(Math.cos((t-fx(11))*fx(10)));out=value+[-value[0]*fx(8)*k/100*c*k,-value[1]*fx(9)*k/100*c*k];")
+    },
+    swing: {
+        "ADBE Position": TL.loopExpr("Swing Controller", TL.LOOP_POS),
+        "ADBE Rotate Z": TL.loopExpr("Swing Controller", "out=value+fx(8)*k*Math.cos((t-fx(10))*fx(9));")
+    }
+};
+
+/* Transform properties to give the marker wrapper: keyframed, and no expression of another kind. */
+TL.wrapTargets = function (layer, touched) {
+    var tr = layer.property("ADBE Transform Group"), out = [];
+    for (var i = 1; i <= tr.numProperties; i++) {
+        var p = tr.property(i);
+        if (!p || p.propertyType !== PropertyType.PROPERTY || p.numKeys === 0 || !p.canSetExpression) continue;
+        var ex = p.expression || "";
+        var mine = ex.indexOf(TL.MOTION_TAG) === 0;
+        if (!mine && !touched[p.matchName]) continue;
+        if (ex && !mine && ex.indexOf("// Text Library - Elastic") !== 0) continue;
+        out.push(p);
+    }
+    return out;
+};
+
+/* (Re)writes the wrapper after an In / Out; returns the marker offsets for TL.addTrMarker. */
+TL.motionWrap = function (layer, ctx) {
+    var touched = {}, i, k, keys = ctx.record.keys;
+    for (i = 0; i < keys.length; i++) if (keys[i].p[0] === "ADBE Transform Group" && keys[i].t) touched[keys[i].p[1]] = true;
+    var props = TL.wrapTargets(layer, touched);
+    if (!props.length) return;
+    var st = layer.startTime, mid = (layer.inPoint + layer.outPoint) / 2;
+    var r = { a0: 1e10, a1: -1e10, b0: 1e10, b1: -1e10, hasIn: false, hasOut: false };
+    for (i = 0; i < props.length; i++) {
+        for (k = 1; k <= props[i].numKeys; k++) {
+            var t = props[i].keyTime(k);
+            if (t < mid) { r.hasIn = true; r.a0 = Math.min(r.a0, t - st); r.a1 = Math.max(r.a1, t - st); }
+            else { r.hasOut = true; r.b0 = Math.min(r.b0, t - st); r.b1 = Math.max(r.b1, t - st); }
+        }
+    }
+    if (!r.hasIn) { r.a0 = r.a1 = 0; }
+    if (!r.hasOut) { r.b0 = r.b1 = 0; }
+    for (i = 0; i < props.length; i++) {
+        var p = props[i], ex = p.expression || "";
+        var elastic = ex.indexOf("// Text Library - Elastic") === 0 || (ex.indexOf(TL.MOTION_TAG) === 0 && ex.indexOf("EL=1;") > 0);
+        if (!ex) ctx.record.keys.push({ p: ["ADBE Transform Group", p.matchName], e: 1 });
+        p.expression = TL.motionExpr(r, elastic, p.matchName === "ADBE Position" ? TL.motionDirInfo(p, mid, ctx.keepDir || ex) : null);
+        p.expressionEnabled = true;
+    }
+    if (r.hasIn) ctx.trIn = st + r.a1 - layer.inPoint;
+    if (r.hasOut) ctx.trOut = layer.outPoint - (st + r.b0);
+};
+
+/* Position of a Motion preset: the side its In comes from / its Out goes to (deg), and the
+   direction / distance chosen in the panel before (kept when the wrapper is rewritten). */
+TL.motionDirInfo = function (p, mid, ex) {
+    var ins = [], outs = [], k;
+    for (k = 1; k <= p.numKeys; k++) (p.keyTime(k) < mid ? ins : outs).push(p.keyValue(k));
+    var ang = function (a, b) {
+        if (!a || !b) return null;
+        var dx = a[0] - b[0], dy = a[1] - b[1];
+        return (dx * dx + dy * dy < 1) ? null : Math.atan2(dy, dx) * 180 / Math.PI;
+    };
+    var ni = ins.length > 1 ? ang(ins[0], ins[ins.length - 1]) : null;
+    var no = outs.length > 1 ? ang(outs[outs.length - 1], outs[0]) : null;
+    if (ni === null && no === null) return null;
+    if (ni === null) ni = no;
+    if (no === null) no = ni;
+    var m = /var DIR=(-?[\d.e]+),DS=([\d.e]+)/.exec(ex || "");
+    return { ni: ni, no: no, d: m ? +m[1] : -999, ds: m ? +m[2] : 100 };
+};
+
+/* Panel: the direction / distance of the Motion presets on the selected layers.
+   dirDeg: null = read only; -999 = as saved. dist: %. */
+TL.motionDirection = function (dirDeg, dist) {
+    var comp = TL.activeComp();
+    if (!comp) return TL.err("No active composition.");
+    var sel = comp.selectedLayers, n = 0, cur = null, i;
+    var write = dirDeg !== null && dirDeg !== undefined;
+    if (write) app.beginUndoGroup("Text Library: Motion Direction");
+    try {
+        for (i = 0; i < sel.length; i++) {
+            var p = sel[i].property("ADBE Transform Group").property("ADBE Position"), ex = "";
+            try { ex = p.expression || ""; } catch (e) {}
+            var m = /var DIR=(-?[\d.e]+),DS=([\d.e]+)/.exec(ex);
+            if (ex.indexOf(TL.MOTION_TAG) !== 0 || !m) continue;
+            n++;
+            if (!cur) { var mn = /,NI=(-?[\d.e]+)/.exec(ex); cur = { dir: +m[1], dist: +m[2], ni: mn ? +mn[1] : 90 }; }
+            if (write) { p.expression = ex.replace(m[0], "var DIR=" + (Math.round(dirDeg * 1e6) / 1e6) + ",DS=" + (Math.round(dist * 1e6) / 1e6)); cur.dir = dirDeg; cur.dist = dist; }
+        }
+        return TL.ok({ count: n, dir: cur ? cur.dir : -999, dist: cur ? cur.dist : 100, ni: cur ? cur.ni : 90 });
+    } catch (e2) {
+        return TL.errFromException(e2);
+    } finally {
+        if (write) app.endUndoGroup();
+    }
+};
+
+/* The controller effect of a loop preset layer ("Jump Controller"), or "". */
+TL.loopController = function (layer) {
+    var tr = layer.property("ADBE Transform Group");
+    for (var i = 1; i <= tr.numProperties; i++) {
+        var p = tr.property(i), ex = "";
+        try { ex = p.expression || ""; } catch (e) {}
+        if (ex.indexOf(TL.LOOP_TAG) === 0) { var m = /effect\("([^"]+)"\)/.exec(ex); return m ? m[1] : "?"; }
+    }
+    return "";
+};
+
+/* The tennis ball the Motion previews are drawn with. */
+TL.BALL = { file: "assets/preview-ball.png", center: [553, 822], radius: 292, size: 280 };
+
+TL.motionPreviewComp = function (target) {
+    var root = TL.ROOT ? new Folder(TL.ROOT) : null;
+    var f = root ? new File(root.fsName + "/" + TL.BALL.file) : null;
+    if (!f || !f.exists) throw new Error("Preview image not found: " + (f ? f.fsName : TL.BALL.file));
+    var footage = app.project.importFile(new ImportOptions(f));
+    var comp = app.project.items.addComp("TL_PREVIEW_MOTION", 1920, 1080, 1, target.duration, TL.PREVIEW_FPS);
+    comp.bgColor = [0, 0, 0];
+    var ball = comp.layers.add(footage), c = TL.BALL.center, r = TL.BALL.radius, q = r * 0.5523;
+    var mask = ball.property("ADBE Mask Parade").addProperty("ADBE Mask Atom"), s = new Shape();
+    s.vertices = [[c[0], c[1] - r], [c[0] + r, c[1]], [c[0], c[1] + r], [c[0] - r, c[1]]];
+    s.inTangents = [[-q, 0], [0, -q], [q, 0], [0, q]];
+    s.outTangents = [[q, 0], [0, q], [-q, 0], [0, -q]];
+    s.closed = true;
+    mask.property("ADBE Mask Shape").setValue(s);
+    mask.property("ADBE Mask Feather").setValue([3, 3]);
+    var tr = ball.property("ADBE Transform Group"), k = TL.BALL.size / (2 * r) * 100;
+    tr.property("ADBE Anchor Point").setValue(c);
+    tr.property("ADBE Position").setValue([960, 540]);
+    tr.property("ADBE Scale").setValue([k, k]);
+    TL.copyLayerAnimation(target.layer(1), ball, target, "in", "");
+    return { comp: comp, footage: footage };
 };
 
 /* ---------- Sequence: stagger layers in time ---------- */
@@ -3396,10 +4183,11 @@ TL.pbHandle = function (comp, T, name, pos) {
 
 // start / end: 0..1 across the layer's visible content (0,0 = top left); blur: maximum blur in px.
 // A layer that already has a Progressive Blur gets one more (Progressive Blur 2, 3, ...).
+/* start, end: 0..1 across the layer; or start = [[start, end, blur], ...] for several blurs at once (one undo step) */
 TL.progressiveBlurAdd = function (start, end, blur) {
     var comp = TL.activeComp();
     if (!comp) return TL.err("No active composition.");
-    blur = Math.max(0, Math.min(500, Number(blur) || 0));
+    var pairs = (start && start[0] instanceof Array) ? start : [[start, end, blur]];
 
     var targets = [], i, j, L, p;
     for (i = 0; i < comp.selectedLayers.length; i++) {
@@ -3430,6 +4218,10 @@ TL.progressiveBlurAdd = function (start, end, blur) {
         var root = TL.getProjectFolder(TL.PROJECT_FOLDER), nums = [];
         for (i = 0; i < targets.length; i++) {
             var T = targets[i];
+            for (var q = 0; q < pairs.length; q++) {
+            start = pairs[q][0];
+            end = pairs[q][1];
+            blur = Math.max(0, Math.min(500, Number(pairs[q][2]) || 0));
             // the next free rig number on this layer
             var used = {}, have = TL.pbEffects(T), n = 1;
             for (j = 0; j < have.length; j++) used[TL.pbNum(have[j].name)] = true;
@@ -3462,6 +4254,7 @@ TL.progressiveBlurAdd = function (start, end, blur) {
             cb.name = TL.PB_FX + TL.pbSuffix(n);
             cb.property("ADBE Compound Blur-0001").setValue(M.index);
             cb.property("ADBE Compound Blur-0002").setValue(blur);
+            }
         }
 
         for (i = 1; i <= comp.numLayers; i++) comp.layer(i).selected = false;
@@ -3487,9 +4280,15 @@ TL.progressiveBlurRemove = function () {
     app.beginUndoGroup("Text Library: Remove Progressive Blur");
     try {
         var done = [], layers = [];
+        // names / keys first: removing one rig makes the other effect objects stale
         for (i = 0; i < picks.length; i++) {
-            for (j = 0; j < picks[i].effects.length; j++) {
-                var e = picks[i].effects[j], key = picks[i].T.index + ":" + e.name;
+            picks[i].names = [];
+            picks[i].tk = picks[i].T.index;
+            for (j = 0; j < picks[i].effects.length; j++) picks[i].names.push(picks[i].effects[j].name);
+        }
+        for (i = 0; i < picks.length; i++) {
+            for (j = 0; j < picks[i].names.length; j++) {
+                var key = picks[i].tk + ":" + picks[i].names[j];
                 for (k = 0; k < done.length; k++) if (done[k] === key) break;
                 if (k < done.length) continue; // start and end of the same blur both selected
                 done.push(key);

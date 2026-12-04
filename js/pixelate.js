@@ -14,15 +14,15 @@
   // the Wave table: [key, label, min, max, step, default, unit, tooltip] - % of the original rig unless noted
   var WAVE = [
     ['dur', 'Duration', 0.3, 5, 0.05, 1.75, 's', 'How long the whole effect takes'],
-    ['pixel', 'Pixel size', 1, 300, 1, 100, '%', 'Size of the pixel squares - the edge grid follows them'],
+    ['pixel', 'Pixel Size', 1, 300, 1, 100, '%', 'Size of the pixel squares - the edge grid follows them'],
     ['width', 'Width', 20, 300, 5, 100, '%', 'How wide the band of pixels is'],
     ['lead', 'Lead', 50, 200, 5, 100, '%', 'How far the wave runs ahead of the layer'],
     ['tail', 'Tail', 10, 300, 5, 100, '%', 'How long the end of the wave takes to fade out'],
     ['soft', 'Softness', 0, 300, 5, 100, '%', 'Blur of the wave and of the reveal edge'],
     ['glow', 'Glow', 0, 300, 5, 100, '%', 'Strength of the glow (0 = no glow)'],
     ['edges', 'Edges', 0, 100, 5, 100, '%', 'Strength of the grid lines'],
-    ['lines', 'Line width', 0, 500, 5, 100, '%', 'Thickness of the grid lines (0 = no lines)'],
-    ['speed', 'Noise speed', 0, 300, 5, 100, '%', 'How fast the squares change colour']
+    ['lines', 'Line Width', 0, 500, 5, 100, '%', 'Thickness of the grid lines (0 = no lines)'],
+    ['speed', 'Noise Speed', 0, 300, 5, 100, '%', 'How fast the squares change colour']
   ];
   function waveDefaults() {
     var w = {};
@@ -322,8 +322,10 @@
     state.wave[key] = v;
     save();
     rows[key].range.value = v;
+    window.TLUi.paint(rows[key].range);
     rows[key].num.value = fmt(s, v);
     rows[key].row.classList.toggle('changed', Math.abs(v - s[5]) > 1e-6);
+    rows[key].row.querySelector('.cr-row-reset').classList.toggle('changed', Math.abs(v - s[5]) > 1e-6);
     redraw();
     liveUpdate();
   }
@@ -344,7 +346,12 @@
     num.type = 'number';
     num.step = s[4];
     box.appendChild(num);
-    row.appendChild(label); row.appendChild(range); row.appendChild(box);
+    var rst = document.createElement('button');
+    rst.className = 'cr-row-reset';
+    rst.title = 'Back to the original';
+    rst.innerHTML = '<svg class="ic" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.3-5.7M4 4v4h4"/></svg>';
+    rst.addEventListener('click', function () { setWave(s[0], s[5]); });
+    row.appendChild(label); row.appendChild(range); row.appendChild(box); row.appendChild(rst);
     $('pxSliders').appendChild(row);
     rows[s[0]] = { spec: s, row: row, range: range, num: num };
     range.addEventListener('input', function () { setWave(s[0], range.value); });
@@ -406,7 +413,7 @@
     live.busy = true;
     App.host('pixelateAdd', state.origin[0], state.origin[1], hostOpts(true)).then(function (r) {
       live.busy = false;
-      if (r.ok && r.count) App.status('PixelateClick updated on ' + (r.count === 1 ? 'the layer' : r.count + ' layers') + '.', 'success');
+      if (r.ok && r.count) App.status('Pixelate updated on ' + (r.count === 1 ? 'the layer' : r.count + ' layers') + '.', 'success');
       else if (!r.ok) App.status(r.error, 'error');
       if (live.again) { live.again = false; runUpdate(); }
     });
@@ -420,7 +427,7 @@
       if (!r.ok) return App.status(r.error, 'error');
       live.on = true; // from now on the Wave table, start point and mode update the effect in AE
       var what = r.count === 1 ? 'the layer' : r.count + ' layers';
-      var msg = 'PixelateClick (' + { 'in': 'Appear', out: 'Disappear', 'static': 'Static' }[state.mode] + ') added to ' + what;
+      var msg = 'Pixelate (' + { 'in': 'Appear', out: 'Disappear', 'static': 'Static' }[state.mode] + ') added to ' + what;
       if (state.auto) {
         var found = (r.colors || []).filter(Boolean);
         if (found.length) {
@@ -442,7 +449,7 @@
     App.host('pixelateRemove').then(function (r) {
       if (!r.ok) return App.status(r.error, 'error');
       live.on = false;
-      App.status('PixelateClick removed from ' + (r.count === 1 ? 'the layer' : r.count + ' layers') + ' - back to static.', 'success');
+      App.status('Pixelate removed from ' + (r.count === 1 ? 'the layer' : r.count + ' layers') + ' - back to static.', 'success');
     });
   });
   window.addEventListener('resize', redraw);

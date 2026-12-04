@@ -96,16 +96,16 @@
   };
 
   var SHAPES = {
-    1: { name: 'Circle', sliders: PATH_SLIDERS },
-    2: { name: 'Path', sliders: PATH_SLIDERS },
-    3: { name: 'Vision', sliders: VISION_SLIDERS },
-    4: { name: 'Orbit', sliders: ORBIT_SLIDERS }
+    1: { name: 'Halo', sliders: PATH_SLIDERS },
+    2: { name: 'Comet', sliders: PATH_SLIDERS },
+    3: { name: 'Horizon', sliders: VISION_SLIDERS },
+    4: { name: 'Planet', sliders: ORBIT_SLIDERS }
   };
 
   // After Effects default label colours (index = layer.label)
   var LABELS = ['#8a8a92', '#b53838', '#e4d84c', '#a9cbc7', '#e5bcc9', '#a9a9ca', '#e7c19e', '#b3c7b3',
     '#677de0', '#4aa44c', '#8e2c9a', '#e8920d', '#7f452a', '#f46dd6', '#3da2a5', '#a89677', '#1e401e'];
-  var SAMPLE = ['#5b8def', '#e8b04a', '#e0705a', '#5cc59a', '#9b7ce0', '#e07aa8', '#4fbcd0', '#c9c06a'];
+  var SAMPLE = ['#0a84ff', '#30d158', '#ffd60a', '#ff375f', '#bf5af2', '#64d2ff', '#ff9f0a', '#5e5ce6'];
 
   var state = {
     shape: 1,
@@ -392,7 +392,7 @@
     var cw = PREVIEW.w, ch = PREVIEW.h;
     var k = Math.min((Wc - 16) / cw, (Hc - 16) / ch);
     var fw = cw * k, fh = ch * k, fx = (Wc - fw) / 2, fy = (Hc - fh) / 2;
-    ctx.fillStyle = '#060607';
+    ctx.fillStyle = '#0b0b0d';
     roundRect(fx, fy, fw, fh, 6);
     ctx.fill();
     ctx.save();
@@ -406,9 +406,9 @@
       lut.pts.forEach(function (q, i) {
         if (i) ctx.lineTo(fx + q[0] * k, fy + q[1] * k); else ctx.moveTo(fx + q[0] * k, fy + q[1] * k);
       });
-      ctx.strokeStyle = 'rgba(79, 188, 208, .28)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = 'rgba(255, 255, 255, .16)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([3, 5]);
       ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -473,6 +473,7 @@
     var r = rows[key];
     if (r) {
       r.range.value = clamp(val, r.s[1], r.s[2]);
+      window.TLUi.paint(r.range);
       if (document.activeElement !== r.num) r.num.value = fmt(r.s, val);
       r.reset.classList.toggle('changed', Math.abs(val - styleValues(state.shape, state.style[state.shape])[key]) > 1e-6);
     }
@@ -491,7 +492,7 @@
         '<span class="cr-label" title="Drag left / right to change">' + s[0] + '</span>' +
         '<input type="range" min="' + s[1] + '" max="' + s[2] + '" step="' + s[3] + '">' +
         '<label class="cr-num"><input type="number" step="' + s[3] + '"></label>' +
-        '<button class="cr-row-reset" title="Back to the style value"><svg viewBox="0 0 16 16"><path d="M3.5 6.5A5 5 0 1 1 3 9"/><path d="M3 3v3.5h3.5"/></svg></button>';
+        '<button class="cr-row-reset" title="Back to the style value"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.3-5.7M4 4v4h4"/></svg></button>';
       var range = row.querySelector('input[type=range]'), num = row.querySelector('input[type=number]');
       var reset = row.querySelector('.cr-row-reset');
       rows[s[0]] = { s: s, range: range, num: num, reset: reset };
@@ -507,7 +508,7 @@
       scrub(row.querySelector('.cr-label'), s);
       box.appendChild(row);
     });
-    $('crCtlTitle').textContent = shape().name + ' Control✦';
+    $('crCtlTitle').textContent = shape().name + ' Control';
   }
 
   // drag the label like an After Effects value (Shift = faster, Ctrl = finer)
@@ -547,9 +548,10 @@
     box.innerHTML = '';
     PRESETS[state.shape].forEach(function (p, i) {
       var b = document.createElement('button');
-      b.textContent = 'Style ' + (i + 1);
+      b.textContent = i + 1;
+      b.title = 'Style ' + (i + 1);
       b.classList.toggle('active', !state.ctrl && state.style[state.shape] === i);
-      if (customPath(state.shape, i)) b.title = 'Uses your saved path';
+      if (customPath(state.shape, i)) b.title = 'Style ' + (i + 1) + ' - uses your saved path';
       b.addEventListener('click', function () { applyStyle(i, true); });
       box.appendChild(b);
     });
@@ -633,7 +635,7 @@
     }
     paintStyles();
     var el = $('crLink');
-    el.textContent = name || 'not linked';
+    el.textContent = name || 'Not linked';
     el.classList.toggle('on', !!name);
     updateRemove();
     updateApplyLabel();
@@ -656,7 +658,7 @@
   }
 
   function updateApplyLabel() {
-    $('crApply').textContent = 'Create ' + shape().name + ' carousel';
+    $('crApply').textContent = 'Create ' + shape().name + ' Carousel';
   }
 
   function refresh(quiet) {
@@ -718,7 +720,7 @@
   function updatePathBar() {
     var sid = state.shape, idx = state.style[sid];
     $('crPathBar').hidden = sid === 4;
-    $('crSavePathLabel').textContent = 'Save path to Style ' + (idx + 1);
+    $('crSavePath').title = 'Save path to Style ' + (idx + 1) + ' - the linked carousel\'s path only, no keyframes or slider values';
   }
 
   // read the path straight from the linked / selected rig in AE and store it over the selected style

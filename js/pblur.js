@@ -1,23 +1,37 @@
-/* Progressive Blur: preview with draggable Start / End + Add / Remove (TL.progressiveBlurAdd in host.jsx) */
+/* Progressive Blur: preview with two draggable Start / End pairs + Add / Remove (TL.progressiveBlurAdd in host.jsx) */
 (function () {
   'use strict';
 
   var App = window.TLApp;
   var $ = function (id) { return document.getElementById(id); };
-  var LS_KEY = 'tl.pblur.v1';
+  var LS_KEY = 'tl.pblur.v2';
   var LEVELS = 8; // the preview stacks this many blur steps along the ramp
+  var COLORS = ['#0a84ff', '#ff9f0a'];
 
-  // start / end: 0..1 across the layer (0,0 = top left), like the PB Start / PB End nulls in AE
-  var state = { start: [0.5, 0.2], end: [0.5, 0.9], blur: 120, visible: false, drag: null };
+  // two blurs, each with start / end: 0..1 across the layer (0,0 = top left), like the PB Start / PB End nulls in AE.
+  // Blur 2 is off until turned on; with both on, Add puts both on the layer (e.g. top and bottom).
+  var state = {
+    pb: [
+      { start: [0.5, 0.55], end: [0.5, 0.95], blur: 120, on: true },
+      { start: [0.5, 0.45], end: [0.5, 0.05], blur: 120, on: false }
+    ],
+    visible: false, drag: null
+  };
   try {
-    var saved = JSON.parse(localStorage.getItem(LS_KEY) || '{}');
-    if (saved.start) state.start = saved.start;
-    if (saved.end) state.end = saved.end;
-    if (saved.blur !== undefined) state.blur = +saved.blur;
+    var saved = JSON.parse(localStorage.getItem(LS_KEY) || 'null');
+    if (!saved) { // older version: one blur
+      var v1 = JSON.parse(localStorage.getItem('tl.pblur.v1') || '{}');
+      if (v1.start) saved = [{ start: v1.start, end: v1.end, blur: v1.blur }];
+    }
+    (saved || []).forEach(function (p, i) {
+      if (!state.pb[i] || !p) return;
+      ['start', 'end', 'blur', 'on'].forEach(function (k) { if (p[k] !== undefined) state.pb[i][k] = p[k]; });
+    });
   } catch (e) {}
   function save() {
-    try { localStorage.setItem(LS_KEY, JSON.stringify({ start: state.start, end: state.end, blur: state.blur })); } catch (e) {}
+    try { localStorage.setItem(LS_KEY, JSON.stringify(state.pb)); } catch (e) {}
   }
+  function active() { return state.pb.filter(function (p) { return p.on; }); }
 
   function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
 
@@ -39,39 +53,39 @@
 
   // the sample layer: a small poster with detail, so the blur reads
   function box(W, H) {
-    var h = H - 24, w = Math.min(W - 24, h * 0.75);
-    return { x: (W - w) / 2, y: 12, w: w, h: h };
+    var h = Math.max(20, Math.min(200, H - 40)), w = Math.max(15, Math.min(W - 24, h * 0.75));
+    return { x: (W - w) / 2, y: (H - h) / 2, w: w, h: h };
   }
 
   function paintArt(b) {
     var g = actx.createLinearGradient(0, b.y, 0, b.y + b.h);
-    g.addColorStop(0, '#2b2f6b');
-    g.addColorStop(0.55, '#c0587a');
-    g.addColorStop(1, '#f2b25c');
+    g.addColorStop(0, '#3b3a6e');
+    g.addColorStop(0.45, '#7a4a7a');
+    g.addColorStop(0.7, '#d0697a');
+    g.addColorStop(1, '#f09a7a');
+    var k = b.h / 200;
     actx.save();
-    roundRect(actx, b.x, b.y, b.w, b.h, 10);
+    roundRect(actx, b.x, b.y, b.w, b.h, 12);
     actx.clip();
     actx.fillStyle = g;
     actx.fillRect(b.x, b.y, b.w, b.h);
-    actx.fillStyle = 'rgba(255, 236, 200, .95)';
+    actx.fillStyle = '#fde3c2';
     actx.beginPath();
-    actx.arc(b.x + b.w * 0.5, b.y + b.h * 0.42, b.w * 0.2, 0, Math.PI * 2);
+    actx.arc(b.x + b.w / 2, b.y + b.h * 0.38 + 28 * k, 28 * k, 0, Math.PI * 2);
     actx.fill();
-    actx.fillStyle = '#1d1b33';
+    // the mountain: the lower 52 %
+    var my = b.y + b.h * 0.48, mh = b.h * 0.52;
+    actx.fillStyle = '#231c33';
     actx.beginPath();
-    actx.moveTo(b.x, b.y + b.h * 0.72);
-    actx.lineTo(b.x + b.w * 0.3, b.y + b.h * 0.55);
-    actx.lineTo(b.x + b.w * 0.55, b.y + b.h * 0.68);
-    actx.lineTo(b.x + b.w * 0.8, b.y + b.h * 0.5);
-    actx.lineTo(b.x + b.w, b.y + b.h * 0.62);
-    actx.lineTo(b.x + b.w, b.y + b.h);
-    actx.lineTo(b.x, b.y + b.h);
+    [[0, 0.3], [0.35, 0], [0.55, 0.3], [0.75, 0.1], [1, 0.35], [1, 1], [0, 1]].forEach(function (p, i) {
+      actx[i ? 'lineTo' : 'moveTo'](b.x + p[0] * b.w, my + p[1] * mh);
+    });
     actx.closePath();
     actx.fill();
-    actx.fillStyle = 'rgba(255, 255, 255, .9)';
-    actx.font = '600 ' + Math.round(b.w * 0.11) + 'px Segoe UI, sans-serif';
+    actx.fillStyle = '#fff';
+    actx.font = '700 ' + (15 * k).toFixed(1) + 'px Segoe UI, sans-serif';
     actx.textAlign = 'center';
-    actx.fillText('TEXT', b.x + b.w / 2, b.y + b.h * 0.18);
+    actx.fillText('TEXT', b.x + b.w / 2, b.y + 28 * k);
     actx.restore();
   }
 
@@ -99,14 +113,15 @@
     ctx.drawImage(art, 0, 0);
 
     // progressive blur: each step is a stronger blur shown from its slice of the ramp onwards
-    var s = pt(b, state.start), e = pt(b, state.end);
     var scale = b.h / 1080; // the Blur value is in AE pixels of a ~1080 px tall layer
-    if (state.blur > 0 && (s[0] !== e[0] || s[1] !== e[1])) {
+    state.pb.forEach(function (p) {
+      var s = pt(b, p.start), e = pt(b, p.end);
+      if (!p.on || p.blur <= 0 || (s[0] === e[0] && s[1] === e[1])) return;
       for (var k = 1; k <= LEVELS; k++) {
         tctx.setTransform(1, 0, 0, 1, 0, 0);
         tctx.clearRect(0, 0, tmp.width, tmp.height);
         tctx.globalCompositeOperation = 'source-over';
-        tctx.filter = 'blur(' + (state.blur * scale * k / LEVELS * dpr).toFixed(2) + 'px)';
+        tctx.filter = 'blur(' + (p.blur * scale * k / LEVELS * dpr).toFixed(2) + 'px)';
         tctx.drawImage(art, 0, 0);
         tctx.filter = 'none';
         tctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -120,36 +135,45 @@
         tctx.fillRect(0, 0, W, H);
         ctx.drawImage(tmp, 0, 0);
       }
-    }
+    });
 
-    // the ramp: dashed line, Start (hollow = sharp) and End (filled = blurred)
+    // the ramps: dashed line, Start (hollow = sharp) and End (filled = blurred); numbered when both are on
+    var two = active().length > 1;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.strokeStyle = 'rgba(255, 255, 255, .7)';
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(s[0], s[1]);
-    ctx.lineTo(e[0], e[1]);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    handle(s, false, 'Start');
-    handle(e, true, 'End');
+    state.pb.forEach(function (p, i) {
+      if (!p.on) return;
+      var s = pt(b, p.start), e = pt(b, p.end), n = two ? ' ' + (i + 1) : '';
+      ctx.strokeStyle = 'rgba(255, 255, 255, .7)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(s[0], s[1]);
+      ctx.lineTo(e[0], e[1]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      handle(s, null, 'Start' + n);
+      handle(e, COLORS[i], 'End' + n);
+    });
   }
 
-  function handle(p, filled, label) {
+  function handle(p, color, label) { // color: filled (the blurred end), null: hollow
     ctx.beginPath();
-    ctx.arc(p[0], p[1], 6, 0, Math.PI * 2);
-    ctx.fillStyle = filled ? '#9b8cf0' : 'rgba(20, 20, 24, .85)';
+    ctx.arc(p[0], p[1], 7.75, 0, Math.PI * 2);
+    ctx.fillStyle = color || '#1c1c1e';
+    ctx.shadowColor = 'rgba(0, 0, 0, .5)';
+    ctx.shadowBlur = 4;
+    ctx.shadowOffsetY = 1;
     ctx.fill();
+    ctx.shadowColor = 'transparent';
     ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 2.5;
     ctx.stroke();
-    ctx.font = '600 10px Segoe UI, sans-serif';
+    ctx.font = '600 11px Segoe UI, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillStyle = 'rgba(0, 0, 0, .6)';
-    ctx.fillText(label, p[0] + 10, p[1] + 4);
+    ctx.fillText(label, p[0] + 13, p[1] + 5);
     ctx.fillStyle = '#fff';
-    ctx.fillText(label, p[0] + 9, p[1] + 3);
+    ctx.fillText(label, p[0] + 13, p[1] + 4);
   }
 
   var raf = 0;
@@ -166,10 +190,17 @@
   }
 
   canvas.addEventListener('mousedown', function (ev) {
-    var l = local(ev), s = pt(l.b, state.start), e = pt(l.b, state.end);
-    var ds = Math.hypot(l.x - s[0], l.y - s[1]), de = Math.hypot(l.x - e[0], l.y - e[1]);
-    // grab the nearer handle (a click anywhere moves it there)
-    state.drag = ds <= de ? 'start' : 'end';
+    var l = local(ev), best = null, bestD = Infinity;
+    // grab the nearest handle of the blurs that are on (a click anywhere moves it there)
+    state.pb.forEach(function (p, i) {
+      if (!p.on) return;
+      ['start', 'end'].forEach(function (k) {
+        var q = pt(l.b, p[k]), d = Math.hypot(l.x - q[0], l.y - q[1]);
+        if (d < bestD) { bestD = d; best = { i: i, k: k }; }
+      });
+    });
+    if (!best) return;
+    state.drag = best;
     canvas.parentNode.classList.add('grab');
     move(ev);
     ev.preventDefault();
@@ -177,7 +208,7 @@
   function move(ev) {
     if (!state.drag) return;
     var f = local(ev).f;
-    state[state.drag] = [clamp(f[0], -0.25, 1.25), clamp(f[1], -0.25, 1.25)];
+    state.pb[state.drag.i][state.drag.k] = [clamp(f[0], -0.25, 1.25), clamp(f[1], -0.25, 1.25)];
     redraw();
   }
   window.addEventListener('mousemove', move);
@@ -188,26 +219,44 @@
     save();
   });
 
-  /* ---------- Blur ---------- */
+  /* ---------- Blur 1 / Blur 2 ---------- */
 
-  function setBlur(v) {
+  var SFX = ['', '2'];
+  function setBlur(i, v) {
     v = clamp(Math.round(+v || 0), 0, 500);
-    state.blur = v;
+    state.pb[i].blur = v;
     save();
-    $('pbBlur').value = v;
-    $('pbBlurNum').value = v;
+    $('pbBlur' + SFX[i]).value = v;
+    window.TLUi.paint($('pbBlur' + SFX[i]));
+    $('pbBlurReset' + SFX[i]).classList.toggle('changed', v !== 120);
+    $('pbBlurNum' + SFX[i]).value = v;
     redraw();
   }
-  $('pbBlur').addEventListener('input', function () { setBlur(this.value); });
-  $('pbBlurNum').addEventListener('change', function () { setBlur(this.value); });
+  function setOn(i, on) {
+    state.pb[i].on = !!on;
+    $('pbOn' + SFX[i]).checked = !!on;
+    document.querySelector('.pb-row[data-pb="' + (i + 1) + '"]').classList.toggle('off', !on);
+    save();
+    redraw();
+  }
+  SFX.forEach(function (sfx, i) {
+    $('pbBlur' + sfx).addEventListener('input', function () { setBlur(i, this.value); });
+    $('pbBlurReset' + sfx).addEventListener('click', function () { setBlur(i, 120); });
+    $('pbBlurNum' + sfx).addEventListener('change', function () { setBlur(i, this.value); });
+    $('pbOn' + sfx).addEventListener('change', function () { setOn(i, this.checked); });
+    setBlur(i, state.pb[i].blur);
+    setOn(i, state.pb[i].on);
+  });
 
   /* ---------- Add / Remove ---------- */
 
   $('pbApply').addEventListener('click', function () {
-    App.host('progressiveBlurAdd', state.start, state.end, state.blur).then(function (r) {
+    var list = active();
+    if (!list.length) return App.status('Turn on Blur 1 or Blur 2 first.', 'error');
+    App.host('progressiveBlurAdd', list.map(function (p) { return [p.start, p.end, p.blur]; })).then(function (r) {
       if (!r.ok) return App.status(r.error, 'error');
-      var n = (r.nums || [1])[0];
-      App.status('Progressive Blur' + (n > 1 ? ' ' + n : '') + ' added' + (r.count > 1 ? ' to ' + r.count + ' layers' : '') + ' - move PB Start / PB End in AE to adjust.', 'success');
+      var what = list.length > 1 ? list.length + ' Progressive Blurs' : 'Progressive Blur';
+      App.status(what + ' added' + (r.count > 1 ? ' to ' + r.count + ' layers' : '') + ' - move PB Start / PB End in AE to adjust.', 'success');
     });
   });
   $('pbRemove').addEventListener('click', function () {
@@ -218,7 +267,6 @@
   });
 
   window.addEventListener('resize', redraw);
-  setBlur(state.blur);
 
   window.TLPBlur = {
     setVisible: function (v) {

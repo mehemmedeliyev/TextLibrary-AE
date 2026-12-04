@@ -29,6 +29,8 @@
 
   var state = {
     cur: [0.87, 0, 0.13, 1],
+    base: [0.87, 0, 0.13, 1], // the shape before Intensity
+    type: '',                 // preset type shown: In, Out, '' = In-Out, ramp
     selected: { set: 'default', name: 'expo' },
     custom: [],
     visible: false,
@@ -111,7 +113,9 @@
   /* Editor                                                              */
   /* ------------------------------------------------------------------ */
 
-  var ED = { x0: 20, w: 180, y0: 170, h: 120 };
+  // the graph is drawn in pixels; the curve keeps its proportions at any panel width, is centred,
+  // and zooms out only as far as its overshoot needs (the zoom stays put while a handle is dragged)
+  var ED = { x0: 0, w: 1, y0: 0, h: 1 }, ED_PAD = 24, ED_RATIO = 1.3;
   function esx(x) { return ED.x0 + x * ED.w; }
   function esy(v) { return ED.y0 - v * ED.h; }
 
@@ -120,24 +124,39 @@
 
   function buildEditor() {
     editor.innerHTML = '';
-    el('rect', { x: 0, y: 0, width: 220, height: 220, class: 'ed-bg' }, editor);
-    for (var i = 0; i <= 4; i++) {
-      el('line', { x1: esx(i / 4), y1: esy(Y_MIN), x2: esx(i / 4), y2: esy(Y_MAX), class: 'ed-grid' }, editor);
-      el('line', { x1: esx(0), y1: esy(i / 4), x2: esx(1), y2: esy(i / 4), class: 'ed-grid' }, editor);
-    }
-    el('line', { x1: esx(0), y1: esy(0), x2: esx(1), y2: esy(0), class: 'ed-unit' }, editor);
-    el('line', { x1: esx(0), y1: esy(1), x2: esx(1), y2: esy(1), class: 'ed-unit' }, editor);
+    ed.grid = el('path', { class: 'ed-grid' }, editor);
+    ed.unit = el('line', { class: 'ed-unit' }, editor);
     ed.l1 = el('line', { class: 'ed-arm' }, editor);
     ed.l2 = el('line', { class: 'ed-arm' }, editor);
     ed.curve = el('path', { class: 'ed-curve' }, editor);
-    el('circle', { cx: esx(0), cy: esy(0), r: 3.5, class: 'ed-end' }, editor);
-    el('circle', { cx: esx(1), cy: esy(1), r: 3.5, class: 'ed-end' }, editor);
-    ed.h1 = el('circle', { r: 7, class: 'ed-handle', 'data-h': 1 }, editor);
-    ed.h2 = el('circle', { r: 7, class: 'ed-handle', 'data-h': 2 }, editor);
+    ed.e1 = el('circle', { r: 4.5, class: 'ed-end' }, editor);
+    ed.e2 = el('circle', { r: 4.5, class: 'ed-end' }, editor);
+    ed.h1 = el('circle', { r: 8, class: 'ed-handle', 'data-h': 1 }, editor);
+    ed.h2 = el('circle', { r: 8, class: 'ed-handle', 'data-h': 2 }, editor);
     [ed.h1, ed.h2].forEach(function (h) { h.addEventListener('pointerdown', startDrag); });
   }
 
+  function fitEditor() {
+    var c = state.cur, d = '', g;
+    var W = editor.clientWidth || 300, H = Math.round(Math.min(parseFloat(getComputedStyle(editor).maxHeight) || 240, W * 0.81));
+    var lo = Math.min(0, c[1], c[3]), hi = Math.max(1, c[1], c[3]);
+    editor.style.height = H + 'px';
+    ED.h = Math.min((H - ED_PAD * 2) / (hi - lo), (W - ED_PAD * 2) / ED_RATIO);
+    ED.w = ED.h * ED_RATIO;
+    ED.x0 = (W - ED.w) / 2;
+    ED.y0 = (H + (hi + lo) * ED.h) / 2;
+    editor.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    var sy = ED.h / 4, sx = ED.w / 8;
+    for (g = ED.x0 % sx; g < W; g += sx) d += 'M' + g + ' 0V' + H;
+    for (g = ED.y0 % sy; g < H; g += sy) d += 'M0 ' + g + 'H' + W;
+    ed.grid.setAttribute('d', d);
+    setAttrs(ed.unit, { x1: esx(0), y1: esy(0), x2: esx(1), y2: esy(1) });
+    setAttrs(ed.e1, { cx: esx(0), cy: esy(0) });
+    setAttrs(ed.e2, { cx: esx(1), cy: esy(1) });
+  }
+
   function drawEditor() {
+    if (!drag) fitEditor();
     var c = state.cur;
     ed.curve.setAttribute('d', curvePath(c, esx, esy));
     setAttrs(ed.l1, { x1: esx(0), y1: esy(0), x2: esx(c[0]), y2: esy(c[1]) });
@@ -177,7 +196,9 @@
     if (!drag) return;
     try { editor.releasePointerCapture(drag.id); } catch (e) {}
     drag = null;
+    drawEditor();
   }
+  window.addEventListener('resize', function () { if (state.visible) drawEditor(); });
   editor.addEventListener('pointerup', endDrag);
   editor.addEventListener('pointercancel', endDrag);
 
@@ -186,7 +207,7 @@
   /* ------------------------------------------------------------------ */
 
   var preview = $('flowPreview'), ball = $('flowBall');
-  var BALL = 14, PAD = 24;
+  var BALL = 12, PAD = 5;
 
   function travel() {
     var w = preview.clientWidth;
@@ -212,31 +233,35 @@
   /* Preset lists                                                        */
   /* ------------------------------------------------------------------ */
 
-  var TH = { x0: 9, w: 38, y0: 42, h: 28 };
-  function tsx(x) { return TH.x0 + x * TH.w; }
-  function tsy(v) { return TH.y0 - v * TH.h; }
+  // a preset tile: small curve in a 100 x 80 box, like the editor's dashed base line
+  function tsx(x) { return 8 + x * 84; }
+  function tsy(v) { return 50 - v * 30; }
 
-  // Default curves as a table: one row per family, columns In / Out / In-Out
+  // one type at a time (In / Out / In-Out / Ramp), nine families each
   var FAMILIES = ['Ease', 'Sine', 'Quad', 'Cubic', 'Quart', 'Quint', 'Expo', 'Circ', 'Back'];
-  var COLUMNS = [['In', 'In'], ['Out', 'Out'], ['', 'In-Out']];
+  var TYPES = [['In', 'In'], ['Out', 'Out'], ['', 'In-Out'], ['ramp', 'Ramp']];
   var BY_NAME = {};
   DEFAULTS.forEach(function (d) { BY_NAME[d.name] = d; });
   RAMPS.forEach(function (d) { BY_NAME[d.name] = d; });
+
+  // [item, label] pairs of a type
+  function itemsOf(type) {
+    if (type === 'ramp') return [[BY_NAME.linear, 'Linear']].concat(RAMPS.map(function (r) { return [r, r.label]; }));
+    return FAMILIES.map(function (f) { return [BY_NAME[f.toLowerCase() + type], f]; });
+  }
 
   function makeThumb(item, set, label) {
     var div = document.createElement('div');
     div.className = 'flow-item';
     div.title = (item.label ? 'Speed ramp · ' + item.label : item.name) + '  (' + fmt(item.v) + ')';
     if (state.selected && state.selected.set === set && state.selected.name === item.name) div.classList.add('active');
-    var svg = el('svg', { viewBox: '0 0 56 50', class: 'flow-thumb' }, div);
-    el('line', { x1: tsx(0), y1: tsy(0), x2: tsx(1), y2: tsy(0), class: 'th-base' }, svg);
+    var svg = el('svg', { viewBox: '0 4 100 62', class: 'flow-thumb' }, div);
+    el('line', { x1: 8, y1: 50, x2: 92, y2: 20, class: 'th-base' }, svg);
     el('path', { d: curvePath(item.v, tsx, tsy), class: 'th-curve' }, svg);
-    if (label) {
-      var l = document.createElement('div');
-      l.className = 'flow-label';
-      l.textContent = label;
-      div.appendChild(l);
-    }
+    var l = document.createElement('div');
+    l.className = 'flow-label';
+    l.textContent = label;
+    div.appendChild(l);
 
     div.addEventListener('click', function () {
       state.selected = { set: set, name: item.name };
@@ -247,89 +272,67 @@
     return div;
   }
 
-  // "expo" -> "Expo · In-Out"
+  // "expo" -> ['Expo', 'In-Out']
   function prettyName(sel) {
-    if (!sel) return 'Custom (unsaved)';
-    if (sel.set !== 'default') return sel.name;
-    if (sel.name === 'linear') return 'Linear';
-    if (BY_NAME[sel.name] && BY_NAME[sel.name].label) return 'Speed ramp · ' + BY_NAME[sel.name].label;
-    for (var i = 0; i < FAMILIES.length; i++) {
-      for (var j = 0; j < COLUMNS.length; j++) {
-        if (FAMILIES[i].toLowerCase() + COLUMNS[j][0] === sel.name) return FAMILIES[i] + ' · ' + COLUMNS[j][1];
-      }
+    if (!sel) return ['Custom', ''];
+    if (sel.set !== 'default') return [sel.name, ''];
+    for (var i = 0; i < TYPES.length; i++) {
+      var list = itemsOf(TYPES[i][0]);
+      for (var j = 0; j < list.length; j++) if (list[j][0] && list[j][0].name === sel.name) return [list[j][1], TYPES[i][1]];
     }
-    return sel.name;
+    return [sel.name, ''];
   }
 
-  function sectionTitle(text) {
-    var h = document.createElement('div');
-    h.className = 'flow-section';
-    h.textContent = text;
-    return h;
+  function section(title, note) {
+    var s = document.createElement('section');
+    s.className = 'm-sec';
+    s.innerHTML = '<div class="s-head"><span class="s-title"></span><span class="s-note"></span></div><div class="box"></div>';
+    s.querySelector('.s-title').textContent = title;
+    s.querySelector('.s-note').textContent = note || '';
+    return s;
   }
 
   function customSection() {
-    var wrap = document.createElement('div');
-    wrap.appendChild(sectionTitle('My curves'));
-    if (!state.custom.length) {
-      var p = document.createElement('p');
-      p.className = 'hint flow-empty';
-      p.textContent = 'No saved curves yet. Shape a curve above and press Save.';
-      wrap.appendChild(p);
-      return wrap;
-    }
+    var sec = section('My Curves', state.custom.length + ' saved'), box = sec.querySelector('.box');
     var grid = document.createElement('div');
-    grid.className = 'flow-custom';
+    grid.className = 'flow-grid';
     state.custom.forEach(function (it) { grid.appendChild(makeThumb(it, 'custom', it.name)); });
-    wrap.appendChild(grid);
-    return wrap;
+    box.appendChild(grid);
+    return sec;
   }
 
-  // Wide and short: families are columns, In / Out / In-Out are the 3 rows - everything fits on screen.
-  function defaultTable() {
-    var wrap = document.createElement('div');
-    wrap.appendChild(sectionTitle('Presets'));
-    var table = document.createElement('div');
-    table.className = 'flow-matrix';
-
-    // header row: empty corner above the row names
-    table.appendChild(document.createElement('div'));
-    FAMILIES.forEach(function (fam) {
-      var h = document.createElement('div');
-      h.className = 'flow-col';
-      h.textContent = fam;
-      table.appendChild(h);
+  function defaultSection() {
+    var sec = section('Presets'), box = sec.querySelector('.box');
+    var tabs = document.createElement('div');
+    tabs.className = 'seg flow-types';
+    TYPES.forEach(function (t) {
+      var b = document.createElement('button');
+      b.textContent = t[1];
+      if (t[0] === 'ramp') b.title = 'Linear, then speed ramps: fast - slow - fast, soft to extreme';
+      b.classList.toggle('active', t[0] === state.type);
+      b.addEventListener('click', function () { state.type = t[0]; renderLists(); });
+      tabs.appendChild(b);
     });
-
-    COLUMNS.forEach(function (c) {
-      var rowName = document.createElement('div');
-      rowName.className = 'flow-row';
-      rowName.textContent = c[1];
-      table.appendChild(rowName);
-      FAMILIES.forEach(function (fam) {
-        var item = BY_NAME[fam.toLowerCase() + c[0]];
-        table.appendChild(item ? makeThumb(item, 'default') : document.createElement('div'));
-      });
-    });
-
-    // last row: Linear and the speed ramps (fast, slow, fast), in the same columns as the rest
-    var ramp = document.createElement('div');
-    ramp.className = 'flow-row';
-    ramp.textContent = 'Ramp';
-    ramp.title = 'Linear, then speed ramps: fast - slow - fast, soft to extreme';
-    table.appendChild(ramp);
-    [BY_NAME.linear].concat(RAMPS).forEach(function (it) { table.appendChild(makeThumb(it, 'default')); });
-    wrap.appendChild(table);
-    return wrap;
+    var grid = document.createElement('div');
+    grid.className = 'flow-grid';
+    itemsOf(state.type).forEach(function (it) { if (it[0]) grid.appendChild(makeThumb(it[0], 'default', it[1])); });
+    box.appendChild(tabs);
+    box.appendChild(grid);
+    return sec;
   }
 
   function renderLists() {
     var root = $('flowLists');
     root.innerHTML = '';
-    root.appendChild(customSection());
-    root.appendChild(defaultTable());
-    var sel = state.selected;
-    $('flowSelName').textContent = prettyName(sel);
+    if (state.custom.length) root.appendChild(customSection());
+    root.appendChild(defaultSection());
+    var sel = state.selected, name = prettyName(sel), title = $('flowSelName');
+    title.textContent = name[0];
+    if (name[1]) {
+      var small = document.createElement('small');
+      small.textContent = name[1];
+      title.appendChild(small);
+    }
     $('flowDelete').disabled = !(sel && sel.set === 'custom');
   }
 
@@ -337,9 +340,13 @@
   /* Actions                                                             */
   /* ------------------------------------------------------------------ */
 
-  // selected === null means the user edited the curve by hand
-  function setCurve(c, selected) {
+  // selected === null means the user edited the curve by hand; keepBase: the Intensity slider is at work
+  function setCurve(c, selected, keepBase) {
     state.cur = c;
+    if (!keepBase) {
+      state.base = c.slice(0);
+      showIntensity(100);
+    }
     if (selected === null && state.selected) {
       state.selected = null;
       renderLists();
@@ -348,6 +355,28 @@
     drawEditor();
     restartPreview();
   }
+
+  // Intensity blends the shape towards linear
+  function showIntensity(v) {
+    $('flowIntensity').value = v;
+    $('flowIntVal').textContent = v + '%';
+    window.TLUi.paint($('flowIntensity'));
+  }
+  $('flowIntensity').addEventListener('input', function () {
+    var t = this.value / 100, lin = [1 / 3, 1 / 3, 2 / 3, 2 / 3];
+    $('flowIntVal').textContent = this.value + '%';
+    setCurve(state.base.map(function (v, i) { return round(lin[i] + (v - lin[i]) * t, 4); }), state.selected, true);
+  });
+
+  $('flowCopy').addEventListener('click', function () {
+    var i = $('flowValues');
+    i.focus();
+    i.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) {}
+    i.blur();
+    App.status(ok ? 'Copied: ' + i.value : i.value, ok ? 'success' : '');
+  });
 
   function apply() {
     var c = state.cur;
@@ -424,5 +453,6 @@
 
   buildEditor();
   $('flowValues').value = fmt(state.cur);
+  showIntensity(100);
   drawEditor();
 })();

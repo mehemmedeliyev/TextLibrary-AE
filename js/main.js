@@ -321,6 +321,7 @@
       var oldSibs = state.order[parentOf(src)];
       if (oldSibs) state.order[parentOf(src)] = oldSibs.filter(function (n) { return n !== name; });
       renameKeys(state.order, src, dest);
+      renameKeys(state.order, ITEMS_KEY + src, ITEMS_KEY + dest); // the preset order of the moved categories
       renameKeys(expanded, src, dest);
       if (state.currentCat && (state.currentCat === src || state.currentCat.indexOf(src + '/') === 0)) {
         state.currentCat = dest + state.currentCat.slice(src.length);
@@ -408,19 +409,67 @@
   /* presets (and sounds) are moved by dragging their card onto a category */
   var dragPreset = null;
 
+  /* ...and reordered by dragging them onto another card of the same category (left / right half) */
+  var ITEMS_KEY = 'items:'; // state.order key prefix for preset order inside a category
+  var dragCard = null, dragOrderChanged = false;
+
   function makePresetDraggable(card, p) {
     card.draggable = true;
+    card.setAttribute('data-id', path.basename(p.dir));
+    card._preset = p;
     card.addEventListener('dragstart', function (e) {
       dragPreset = p;
+      dragCard = card;
+      dragOrderChanged = false;
       card.classList.add('dragging');
       e.dataTransfer.effectAllowed = 'move';
       try { e.dataTransfer.setData('text/plain', p.name); } catch (err) {}
     });
     card.addEventListener('dragend', function () {
       dragPreset = null;
+      dragCard = null;
       card.classList.remove('dragging');
       clearDropMarks();
+      if (dragOrderChanged) saveCardOrder(p.cat);
     });
+    card.addEventListener('dragover', function (e) {
+      if (!dragCard || dragCard === card || state.query || !card._preset || card._preset.cat !== dragPreset.cat) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      var r = card.getBoundingClientRect();
+      var after = $('grid').classList.contains('list') ? e.clientY > r.top + r.height / 2 : e.clientX > r.left + r.width / 2;
+      var ref = after ? card.nextElementSibling : card;
+      if (ref === dragCard || dragCard.nextElementSibling === ref) return; // already there
+      slideCards(function () { card.parentNode.insertBefore(dragCard, ref); });
+      dragOrderChanged = true;
+    });
+    card.addEventListener('drop', function (e) { if (dragCard && dragOrderChanged) e.preventDefault(); });
+  }
+
+  // move cards in the DOM and let the others slide to their new places (FLIP)
+  function slideCards(change) {
+    var cards = Array.prototype.slice.call($('grid').children);
+    var from = cards.map(function (c) { return c.getBoundingClientRect(); });
+    change();
+    cards.forEach(function (c, i) {
+      var to = c.getBoundingClientRect(), dx = from[i].left - to.left, dy = from[i].top - to.top;
+      if (!dx && !dy) return;
+      c.style.transition = 'none';
+      c.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
+      void c.offsetWidth;
+      c.style.transition = 'transform .28s cubic-bezier(.2, .9, .25, 1)';
+      c.style.transform = '';
+    });
+  }
+
+  function saveCardOrder(cat) {
+    var ids = Array.prototype.slice.call($('grid').children)
+      .filter(function (c) { return c._preset && c._preset.cat === cat; })
+      .map(function (c) { return c.getAttribute('data-id'); });
+    state.order[ITEMS_KEY + cat] = ids;
+    try { saveOrder(); } catch (e) { return status('Could not save the order: ' + e.message, 'error'); }
+    state.presets[cat] = readCategory(cat);
+    syncPush('Library: reorder presets in "' + cat + '"');
   }
 
   function movePreset(p, cat) {
@@ -479,7 +528,15 @@
         list.push(meta);
       } catch (e) { /* broken preset - ignore */ }
     });
-    list.sort(function (a, b) { return String(a.name).localeCompare(String(b.name)); });
+    // the order set by dragging cards (stored with the category order, so it syncs); new ones go last, by name
+    var ord = state.order[ITEMS_KEY + cat] || [];
+    list.sort(function (a, b) {
+      var ia = ord.indexOf(path.basename(a.dir)), ib = ord.indexOf(path.basename(b.dir));
+      if (ia < 0 && ib < 0) return String(a.name).localeCompare(String(b.name));
+      if (ia < 0) return 1;
+      if (ib < 0) return -1;
+      return ia - ib;
+    });
     return list;
   }
 
@@ -491,14 +548,24 @@
   /* UI: status / busy / modals                                          */
   /* ------------------------------------------------------------------ */
 
+  // status: a small notice at the bottom that fades out (errors stay a little longer; hover keeps it)
+  var toast = { timer: 0 };
   function status(msg, kind) {
-    var el = $('status');
+    var el = $('status'), bar = el.parentNode;
     el.innerHTML = '';
     var span = document.createElement('span');
     if (kind) span.className = kind;
     span.textContent = msg;
     el.title = msg; // long messages are cut off - hover shows the full text
     el.appendChild(span);
+    bar.setAttribute('data-kind', kind || '');
+    bar.classList.add('show');
+    clearTimeout(toast.timer);
+    var hide = function () {
+      if (bar.matches(':hover')) { toast.timer = setTimeout(hide, 800); return; }
+      bar.classList.remove('show');
+    };
+    toast.timer = setTimeout(hide, kind === 'error' || kind === 'warn' ? 6000 : 2600);
   }
 
   function busy(text) {
@@ -522,17 +589,29 @@
 
   // Each category gets its own colour (cycled), like the coloured icon circles on dashboard cards
   var CAT_COLORS = [
-    ['#3d8bff', '61, 139, 255'],
-    ['#ffd23f', '255, 210, 63'],
-    ['#ff7a3d', '255, 122, 61'],
-    ['#5ee87a', '94, 232, 122'],
-    ['#a65cff', '166, 92, 255'],
-    ['#ff5fa2', '255, 95, 162'],
-    ['#36d6e7', '54, 214, 231']
+    ['#0a84ff', '10, 132, 255'],
+    ['#ffd60a', '255, 214, 10'],
+    ['#ff9f0a', '255, 159, 10'],
+    ['#30d158', '48, 209, 88'],
+    ['#bf5af2', '191, 90, 242'],
+    ['#ff375f', '255, 55, 95'],
+    ['#64d2ff', '100, 210, 255']
   ];
-  var CAT_ICON = '<svg viewBox="0 0 16 16"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.4 1.5h4.8A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>';
+  var CAT_ICON = '<svg class="ic" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  var TEXT_ICON = '<svg class="ic" viewBox="0 0 24 24"><path d="M5 6V5h14v1M12 5v14M9.5 19h5"/></svg>';
+  var MOTION_ICON = '<svg class="ic" viewBox="0 0 24 24"><circle cx="15" cy="12" r="5"/><path d="M3 9h4M2 12h5M3 15h4"/></svg>';
+  var SOUND_ICON = '<svg class="ic" viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2"/></svg>';
+  var MORE_ICON = '<svg class="ic" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="19" cy="12" r="1.2" fill="currentColor"/></svg>';
+  // a top-level folder shows what it holds: text animations, motions, sounds, or a plain folder; sub-folders are folders
+  function catIcon(node) {
+    if (node.depth > 0) return CAT_ICON;
+    var list = presetsUnder(node.id);
+    if (!list.length) return CAT_ICON;
+    if (list.every(function (p) { return p.type === 'sound'; })) return SOUND_ICON;
+    return list.every(function (p) { return p.type === 'motion'; }) ? MOTION_ICON : TEXT_ICON;
+  }
 
-  var CHEVRON = '<svg viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>';
+  var CHEVRON = '<svg class="ic" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
 
   // folder tree: top-level folders get a colour, sub-folders inherit it
   function renderCats() {
@@ -544,12 +623,12 @@
       var open = !!expanded[node.id];
       if (node.id === state.currentCat && !state.query) li.classList.add('active');
       if (node.depth > 0) li.classList.add('sub');
-      li.style.paddingLeft = (6 + node.depth * 16) + 'px';
+      li.style.paddingLeft = (8 + node.depth * 18) + 'px';
       li.style.setProperty('--cat', color[0]);
       li.style.setProperty('--cat-rgb', color[1]);
       li.innerHTML =
         '<span class="chev' + (hasKids ? '' : ' none') + (open ? ' open' : '') + '">' + (hasKids ? CHEVRON : '') + '</span>' +
-        '<span class="cat-icon">' + CAT_ICON + '</span><span class="label"></span><span class="count"></span>';
+        '<span class="cat-icon">' + catIcon(node) + '</span><span class="label"></span><span class="count"></span>';
       li.querySelector('.label').textContent = node.name;
       li.querySelector('.label').title = catLabel(node.id);
       li.querySelector('.count').textContent = presetsUnder(node.id).length;
@@ -564,6 +643,7 @@
         renderCats();
       });
       li.addEventListener('click', function () {
+        showLibEdit(false);
         state.currentCat = node.id;
         state.query = '';
         $('search').value = '';
@@ -593,9 +673,12 @@
     stopSound();
     stopPlayback();
     grid.innerHTML = '';
-    $('contentHead').textContent = state.query
-      ? list.length + ' result' + (list.length === 1 ? '' : 's') + ' for "' + state.query + '"'
-      : (state.currentCat ? catLabel(state.currentCat) : '');
+    // title line: the category (or the search) and how many items it holds
+    var head = $('contentHead');
+    head.children[0].textContent = state.query ? 'Results' : (state.currentCat ? state.currentCat.split('/').pop() : '');
+    head.children[1].textContent = list.length + (list.length === 1 ? ' item' : ' items');
+    head.hidden = !state.query && !state.currentCat;
+    grid.classList.toggle('list', list.length > 0 && list.every(function (p) { return p.type === 'sound'; })); // sounds: rows
 
     $('empty').hidden = list.length > 0;
     if (!list.length) {
@@ -617,6 +700,16 @@
     return s < 60 ? (Math.round(s * 10) / 10) + 's' : Math.floor(s / 60) + ':' + ('0' + Math.round(s % 60)).slice(-2);
   }
 
+  // the panel is resized: waveforms are drawn again at their new width (not stretched)
+  var waveObserver = window.ResizeObserver ? new ResizeObserver(function (entries) {
+    entries.forEach(function (en) {
+      var cv = en.target;
+      if (!cv.isConnected) return waveObserver.unobserve(cv);
+      if (sound && sound.card.contains(cv)) return; // the playing one redraws every frame
+      drawWave(cv, cv.__peaks, 0);
+    });
+  }) : null;
+
   function drawWave(cv, peaks, played) {
     var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
     if (!w || !h) return;
@@ -624,11 +717,11 @@
     var g = cv.getContext('2d'), n = peaks && peaks.length ? peaks.length : 64, bw = w / n;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     var css = getComputedStyle(document.documentElement);
-    var on = css.getPropertyValue('--accent').trim() || '#3d8bff', off = 'rgba(255,255,255,.22)';
+    var on = css.getPropertyValue('--accent').trim() || '#3d8bff', off = '#636366';
     for (var i = 0; i < n; i++) {
-      var a = peaks && peaks.length ? peaks[i] : 0.08, bh = Math.max(2, a * h * 0.7);
+      var a = peaks && peaks.length ? peaks[i] : 0.08, bh = Math.max(2, a * h), w1 = Math.max(1.5, Math.min(3, bw - 2));
       g.fillStyle = (i + 0.5) / n <= played ? on : off;
-      g.fillRect(i * bw + bw * 0.2, (h - bh) / 2, Math.max(1, bw * 0.6), bh);
+      g.fillRect(i * bw + (bw - w1) / 2, (h - bh) / 2, w1, bh);
     }
   }
 
@@ -675,18 +768,20 @@
     var card = document.createElement('div');
     card.className = 'card sound-card';
     card.innerHTML =
-      '<div class="thumb"><canvas class="wave"></canvas>' +
-      '<button class="sound-play" title="Play / stop"><svg viewBox="0 0 16 16"><path class="i-play" d="M5.5 3.5v9l7-4.5z"/><path class="i-stop" d="M4.5 4.5h7v7h-7z"/></svg></button>' +
+      '<button class="sound-play" title="Play / stop"><svg class="ic i-play" viewBox="0 0 24 24"><path d="M8 5.5v13a1 1 0 0 0 1.5.9l10-6.5a1 1 0 0 0 0-1.7l-10-6.5A1 1 0 0 0 8 5.5z"/></svg>' +
+      '<svg class="ic i-stop" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg></button>' +
+      '<span class="name"></span><canvas class="wave"></canvas><span class="cat"></span>' +
+      '<button class="card-act primary-act" title="Add to the active composition at the current time">Add</button>' +
       '<span class="sound-len"></span>' +
-      '<div class="card-actions"><button class="card-act primary-act" title="Add to the active composition at the current time">Add</button></div></div>' +
-      '<div class="meta"><span class="badge sound">SFX</span><span class="name"></span><span class="cat"></span>' +
-      '<button class="icon-btn menu-btn" title="More">&#x2630;</button></div>';
+      '<button class="menu-btn" title="More">' + MORE_ICON + '</button>';
     card.querySelector('.name').textContent = p.name;
     card.querySelector('.name').title = p.name;
     card.querySelector('.sound-len').textContent = fmtLen(p.duration);
     if (state.query || p.cat !== state.currentCat) card.querySelector('.cat').textContent = p.cat.split('/').pop();
     var cv = card.querySelector('canvas');
+    cv.__peaks = p.peaks;
     requestAnimationFrame(function () { drawWave(cv, p.peaks, 0); });
+    if (waveObserver) waveObserver.observe(cv);
 
     card.querySelector('.sound-play').addEventListener('click', function (e) { e.stopPropagation(); playSound(card, p); });
     card.querySelector('.card-act').addEventListener('click', function (e) { e.stopPropagation(); addSound(p); });
@@ -699,7 +794,6 @@
     });
     // drag the card onto a category in the sidebar to move it there
     makePresetDraggable(card, p);
-    card.addEventListener('dblclick', function (e) { e.preventDefault(); addSound(p); });
     card.querySelector('.menu-btn').addEventListener('click', function (e) { e.stopPropagation(); openCardMenu(this, p); });
     return card;
   }
@@ -774,28 +868,33 @@
   function makeCard(p) {
     var card = document.createElement('div');
     card.className = 'card';
-    // text animations: In / Out / Remove; compositions: Apply
+    // text animations: In / Out (Remove is in the Edit area that opens after them); compositions: Apply
     var actions = p.type === 'complex'
       ? '<button class="card-act primary-act" data-mode="apply" title="Add as a precomp at the current time">Apply</button>'
       : '<button class="card-act primary-act" data-mode="in" title="Add to the start of the selected layers">In</button>' +
         '<button class="card-act primary-act" data-mode="out" title="Add to the end of the selected layers (played in reverse)">Out</button>' +
-        '<button class="card-act remove-act" data-mode="remove" title="Remove only this preset from the selected layers (its keyframes, expressions, animators, effects)">Remove</button>';
+        '<button class="card-act primary-act" data-mode="inout" title="Add to the start and the end of the selected layers">In·Out</button>';
+    // animations: a small corner button takes every Text Library animation off the selected layers
+    var removeBtn = p.type === 'complex' ? ''
+      : '<button class="card-remove" title="Remove animation from the selected layers (the preset stays in the library)">' +
+        '<svg class="ic" viewBox="0 0 24 24"><path d="M9.5 3.5h5M4 6.5h16M6 6.5v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-12M10 10.5v6M14 10.5v6"/></svg></button>';
     card.innerHTML =
-      '<div class="thumb"><img alt=""><div class="card-actions">' + actions + '</div></div>' +
-      '<div class="meta"><span class="badge"></span><span class="name"></span><span class="cat"></span>' +
-      '<button class="icon-btn menu-btn" title="More">&#x2630;</button></div>';
+      '<div class="thumb"><img alt="">' + removeBtn + '<div class="card-actions">' + actions + '</div></div>' +
+      '<div class="meta"><span class="name"></span><span class="cat"></span>' +
+      '<button class="menu-btn" title="More">' + MORE_ICON + '</button></div>';
 
     var img = card.querySelector('img');
     img.src = thumbUrl(p);
-    var badge = card.querySelector('.badge');
-    badge.textContent = p.type === 'complex' ? 'COMP' : 'T';
-    if (p.type === 'complex') badge.classList.add('complex');
-    badge.title = p.type === 'complex' ? 'Composition - added as a precomp' : 'Text animation - applied to the selected layers';
     card.querySelector('.name').textContent = p.name;
     card.querySelector('.name').title = p.name;
-    // inside a parent folder or in search results, show which sub-folder a preset is from
-    if (state.query || p.cat !== state.currentCat) card.querySelector('.cat').textContent = p.cat.split('/').pop();
+    card.querySelector('.cat').textContent = p.cat.split('/').pop();
+    card.querySelector('.cat').title = p.type === 'complex' ? 'Composition - added as a precomp'
+      : p.type === 'motion' ? 'Motion - applied to any selected layer' : 'Text animation - applied to the selected text layers';
 
+    // a click marks the card (its buttons stay visible)
+    card.addEventListener('click', function () {
+      Array.prototype.forEach.call(card.parentNode.children, function (c) { c.classList.toggle('sel', c === card); });
+    });
     card.addEventListener('mouseenter', function () { startPlayback(img, p); });
     card.addEventListener('mouseleave', function () { stopPlayback(); img.src = thumbUrl(p); });
     Array.prototype.forEach.call(card.querySelectorAll('.card-act'), function (b) {
@@ -803,6 +902,11 @@
       b.addEventListener('dblclick', function (e) { e.stopPropagation(); });
     });
     card.addEventListener('dblclick', function () { applyPreset(p, p.type === 'complex' ? 'apply' : 'in'); });
+    var rb = card.querySelector('.card-remove');
+    if (rb) {
+      rb.addEventListener('click', function (e) { e.stopPropagation(); applyPreset(p, 'remove'); });
+      rb.addEventListener('dblclick', function (e) { e.stopPropagation(); });
+    }
     card.querySelector('.menu-btn').addEventListener('click', function (e) {
       e.stopPropagation();
       openCardMenu(this, p);
@@ -831,6 +935,7 @@
   function openCardMenu(anchor, p) {
     closeMenus();
     menuPreset = p;
+    anchor.classList.add('open');
     placeMenu($('cardMenu'), anchor.getBoundingClientRect());
   }
 
@@ -853,19 +958,24 @@
   }
 
   function closeCardMenu() {
-    $('cardMenu').hidden = true;
+    closeMenus();
   }
 
   function closeMenus() {
     ['cardMenu', 'moveMenu', 'catMenu'].forEach(function (id) { $(id).hidden = true; });
+    Array.prototype.forEach.call(document.querySelectorAll('.menu-btn.open'), function (b) { b.classList.remove('open'); });
   }
 
   document.addEventListener('click', function (e) {
-    ['cardMenu', 'moveMenu', 'catMenu'].forEach(function (id) {
-      if (!$(id).hidden && !$(id).contains(e.target)) $(id).hidden = true;
-    });
+    var inside = ['cardMenu', 'moveMenu', 'catMenu'].some(function (id) { return !$(id).hidden && $(id).contains(e.target); });
+    if (!inside) closeMenus();
   });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeMenus(); });
+  // a click outside the cards (empty space, sidebar...) takes the blue outline off the marked card
+  document.addEventListener('click', function (e) {
+    if (e.target.closest && e.target.closest('.card, #cardMenu, #moveMenu')) return;
+    Array.prototype.forEach.call(document.querySelectorAll('.card.sel'), function (c) { c.classList.remove('sel'); });
+  });
 
   // right click on a category: Remove
   var menuCat = null;
@@ -903,6 +1013,22 @@
     });
   });
 
+  Array.prototype.forEach.call($('alignPad').querySelectorAll('button'), function (b) {
+    b.addEventListener('click', function () {
+      motion('alignLayers', [b.getAttribute('data-align')], function (r) {
+        return plural(r.count, 'layer') + ' aligned to the ' + r.target + '.';
+      });
+    });
+  });
+
+  // info icons: the explanation opens on hover / focus (CSS); a click keeps it open until the next click
+  Array.prototype.forEach.call(document.querySelectorAll('.info-tip'), function (t) {
+    t.addEventListener('click', function (e) { e.stopPropagation(); t.classList.toggle('open'); });
+  });
+  document.addEventListener('click', function () {
+    Array.prototype.forEach.call(document.querySelectorAll('.info-tip.open'), function (t) { t.classList.remove('open'); });
+  });
+
   function propCount(n) { return n + (n === 1 ? ' property' : ' properties'); }
 
   $('mElastic').addEventListener('click', function () {
@@ -938,9 +1064,23 @@
     });
   });
 
+  function created(r) { return r.name ? '"' + r.name + '" created.' : 'No layer created.'; }
   Array.prototype.forEach.call(document.querySelectorAll('[data-new]'), function (b) {
     b.addEventListener('click', function () {
-      motion('newLayer', [b.getAttribute('data-new')], function (r) { return r.name ? '"' + r.name + '" created.' : 'No layer created.'; });
+      var type = b.getAttribute('data-new');
+      if (type !== 'solid') return motion('newLayer', [type], created);
+      // solid: pick the colour in the panel's picker first (starts on the last solid colour)
+      var last = null;
+      try { last = JSON.parse(localStorage.getItem('tl.solidColor') || 'null'); } catch (e) {}
+      window.TLColor.open({
+        title: 'New solid',
+        okLabel: 'Add solid',
+        color: last || [1, 1, 1],
+        onPick: function (rgb) {
+          try { localStorage.setItem('tl.solidColor', JSON.stringify(rgb)); } catch (e) {}
+          motion('newLayer', ['solid', rgb], created);
+        }
+      });
     });
   });
 
@@ -1031,14 +1171,16 @@
       });
     }
 
-    // find the slot under the mouse: left half of an item -> before it, right half -> after it
+    // find the slot under the mouse: first half of an item -> before it, second half -> after it
+    // (top / bottom halves for full-width items, left / right for tiles)
     function reorderAt(p) {
       var list = items();
       for (var i = 0; i < list.length; i++) {
         var c = list[i];
         if (c === drag.item) continue;
         if (p.x < c.offsetLeft || p.x > c.offsetLeft + c.offsetWidth || p.y < c.offsetTop || p.y > c.offsetTop + c.offsetHeight) continue;
-        var ref = p.x < c.offsetLeft + c.offsetWidth / 2 ? c : c.nextElementSibling;
+        var first = c.offsetWidth > box.clientWidth * 0.6 ? p.y < c.offsetTop + c.offsetHeight / 2 : p.x < c.offsetLeft + c.offsetWidth / 2;
+        var ref = first ? c : c.nextElementSibling;
         if (ref !== drag.item && ref !== drag.item.nextElementSibling) move(drag.item, ref);
         return;
       }
@@ -1111,7 +1253,24 @@
   }
 
   // cards are dragged by their header, new-layer tiles by the whole tile
-  makeSortable(document.querySelector('.motion-deck'), '.m-card', '.m-head', 'data-card', 'tl.motionOrder');
+  Array.prototype.forEach.call(document.querySelectorAll('.motion-deck'), function (deck) {
+    makeSortable(deck, '.m-card', '.m-head', 'data-card', deck.getAttribute('data-order'));
+  });
+
+  // sections fold with a click on their header; remembered per section
+  var folded = {};
+  try { folded = JSON.parse(localStorage.getItem('tl.folded') || '{}') || {}; } catch (e) {}
+  Array.prototype.forEach.call(document.querySelectorAll('.m-card[data-card]'), function (card) {
+    var id = card.getAttribute('data-card'), btn = card.querySelector('.m-fold');
+    card.classList.toggle('folded', !!folded[id]);
+    if (!btn) return;
+    btn.addEventListener('mousedown', function (e) { e.stopPropagation(); }); // not a drag
+    card.querySelector('.m-head').addEventListener('click', function () { // (a drag swallows its click)
+      folded[id] = !folded[id];
+      card.classList.toggle('folded', folded[id]);
+      try { localStorage.setItem('tl.folded', JSON.stringify(folded)); } catch (e2) {}
+    });
+  });
   makeSortable(document.querySelector('.m-layers'), '.m-layer', null, 'data-new', 'tl.newLayerOrder');
 
   /* ------------------------------------------------------------------ */
@@ -1318,6 +1477,19 @@
   /* Deep copy                                                           */
   /* ------------------------------------------------------------------ */
 
+  $('btnCropPre').addEventListener('click', function (e) {
+    var whole = e.shiftKey;
+    busy('Crop precomp...');
+    host('cropPrecomp', whole).then(function (r) {
+      busy(null);
+      if (!r.ok) return status(r.error, 'error');
+      var notes = [];
+      if (r.leaves) notes.push('the animation leaves this box at other times - undo and Shift-click to fit all of it');
+      if (r.glow) notes.push('glow / shadow / blur past the edge is cut');
+      status('"' + r.name + '" - ' + r.width + ' x ' + r.height + ', ' + plural(r.layers, 'layer') + (notes.length ? '. Note: ' + notes.join('; ') : '') + '.', notes.length ? 'warn' : 'success');
+    });
+  });
+
   $('btnDeepCopy').addEventListener('click', function () {
     busy('Deep Copy...');
     host('deepCopy').then(function (r) {
@@ -1376,6 +1548,116 @@
   /* Apply                                                               */
   /* ------------------------------------------------------------------ */
 
+  /* Edit area above the cards: opens after In / Out with the text layers the animation went on -
+     text, colour, size... (the same editor as Layer > Composition) and Remove for the animation */
+  /* Motion presets: 8 arrows around a ball (shown on hover) - the side the In comes from,
+     the Out goes back there; Distance scales the move. Changes the selected layers live. */
+  var DIRS = [
+    [-135, 'Top left'], [-90, 'Top'], [-45, 'Top right'], [180, 'Left'],
+    [0, 'Right'], [135, 'Bottom left'], [90, 'Bottom'], [45, 'Bottom right']
+  ];
+  var dirState = { dir: -999, dist: 100, ni: 90 };
+  var ARROW = '<svg class="ic" viewBox="0 0 24 24"><path d="M5 12h13M13 7l5 5-5 5"/></svg>';
+  (function buildDirStage() {
+    var stage = $('dirStage');
+    DIRS.forEach(function (d) {
+      var b = document.createElement('button');
+      var a = d[0] * Math.PI / 180;
+      b.className = 'dir-btn';
+      b.setAttribute('data-dir', d[0]);
+      b.title = 'From ' + d[1].toLowerCase();
+      b.style.left = (50 + 37 * Math.cos(a)) + '%';
+      b.style.top = (50 + 37 * Math.sin(a)) + '%';
+      b.innerHTML = ARROW;
+      // the arrow points at the ball: the way the layer moves in
+      b.querySelector('svg').style.transform = 'rotate(' + (d[0] + 180) + 'deg)';
+      b.addEventListener('click', function () { setDir(d[0], dirState.dist); });
+      stage.appendChild(b);
+    });
+  })();
+  function snapDir(deg) {
+    var best = DIRS[0], bd = 1e9;
+    DIRS.forEach(function (d) {
+      var diff = Math.abs(((deg - d[0]) % 360 + 540) % 360 - 180);
+      if (diff < bd) { bd = diff; best = d; }
+    });
+    return best;
+  }
+  function paintDir() {
+    var active = snapDir(dirState.dir > -998 ? dirState.dir : dirState.ni);
+    Array.prototype.forEach.call(document.querySelectorAll('.dir-btn'), function (b) {
+      b.classList.toggle('on', +b.getAttribute('data-dir') === active[0]);
+    });
+    $('dirName').textContent = 'From ' + active[1].toLowerCase() + (dirState.dir > -998 ? '' : ' (saved)');
+    $('dirDist').value = Math.min(300, dirState.dist);
+    $('dirDistNum').value = Math.round(dirState.dist);
+    window.TLUi.paint($('dirDist'));
+    $('dirReset').classList.toggle('changed', dirState.dir > -998 || dirState.dist !== 100);
+  }
+  function setDir(dir, dist) {
+    // picking the saved side again = as saved
+    if (dir > -998 && snapDir(dirState.ni)[0] === dir && Math.abs(dirState.ni - dir) < 23) dir = -999;
+    dirState.dir = dir;
+    dirState.dist = dist;
+    paintDir();
+    host('motionDirection', dir, dist).then(function (r) {
+      if (!r.ok) return status(r.error, 'error');
+      if (!r.count) return status('Select the layers the motion went on.', 'error');
+    });
+  }
+  var distTimer = null;
+  function distFrom(v) {
+    v = Math.max(1, Math.min(1000, +v || 100));
+    dirState.dist = v;
+    paintDir();
+    clearTimeout(distTimer);
+    distTimer = setTimeout(function () { setDir(dirState.dir, v); }, 180);
+  }
+  $('dirDist').addEventListener('input', function () { distFrom(this.value); });
+  $('dirDistNum').addEventListener('change', function () { distFrom(this.value); });
+  $('dirReset').addEventListener('click', function () { setDir(-999, 100); });
+
+  function showLibDir(isMotion) {
+    $('libDir').hidden = true;
+    if (!isMotion) return Promise.resolve();
+    return host('motionDirection', null, 0).then(function (r) {
+      if (!r.ok || !r.count) return;
+      dirState = { dir: r.dir, dist: r.dist, ni: r.ni };
+      paintDir();
+      $('libDir').hidden = false;
+    });
+  }
+
+  function openLibEdit(presetName, applied, isMotion) {
+    Promise.all([host('selectedTexts'), showLibDir(isMotion)]).then(function (res) {
+      var r = res[0];
+      var texts = r.ok ? r.texts : [];
+      if (!texts.length && !applied) return;
+      var list = $('libEditList');
+      list.innerHTML = '';
+      texts.forEach(function (t) { list.appendChild(makeEditItem(t)); });
+      $('libEditSub').textContent = presetName + ' · ' + plural(texts.length || applied, 'layer');
+      showLibEdit(true);
+    });
+  }
+  // the Edit area fills the content (cards hidden) until it is closed
+  function showLibEdit(on) {
+    $('libEdit').hidden = !on;
+    document.querySelector('.content').classList.toggle('editing', on);
+    if (on) document.querySelector('.content').scrollTop = 0;
+  }
+  $('libEditClose').addEventListener('click', function () { showLibEdit(false); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !$('libEdit').hidden && !document.querySelector('.modal-back:not([hidden])')) showLibEdit(false); });
+  $('libEditRemove').addEventListener('click', function () {
+    busy('Removing animation...');
+    host('removePreset', '').then(function (r) {
+      busy(null);
+      if (!r.ok) return status(r.error, 'error');
+      showLibEdit(false);
+      status('Animation removed - ' + plural(r.layers, 'layer') + ' back to static.', 'success');
+    });
+  });
+
   // mode: 'apply' (composition) | 'in' | 'out' | 'remove' (text animation)
   function applyPreset(p, mode) {
     var aep = path.join(p.dir, 'preset.aep');
@@ -1400,7 +1682,8 @@
         busy(null);
         if (!r.ok) return status(r.error, 'error');
         if (!r.applied) return status('None of the selected layers is a text layer.', 'error');
-        var msg = '"' + p.name + '" (' + (mode === 'out' ? 'Out' : 'In') + ') applied to ' + r.applied + ' layer' + (r.applied === 1 ? '' : 's') + '.';
+        openLibEdit(p.name, r.applied, true);
+        var msg = '"' + p.name + '" (' + (mode === 'out' ? 'Out' : mode === 'inout' ? 'In + Out' : 'In') + ') applied to ' + r.applied + ' layer' + (r.applied === 1 ? '' : 's') + '.';
         if (r.skipped) msg += ' (' + r.skipped + ' non-text layer' + (r.skipped === 1 ? '' : 's') + ' skipped)';
         if (r.warnings && r.warnings.length) {
           status(msg + ' Problems: ' + r.warnings.join(' | '), 'warn');
@@ -1417,6 +1700,7 @@
 
   var TYPE_HINTS = {
     simple: 'Select ONE animated text layer in the timeline. Keyframes, text animators, effects and masks are saved.',
+    motion: 'Select ONE animated layer (e.g. a shape) in the timeline. Its keyframes, expressions and effects are saved and can go on any layer; the preview shows a ball.',
     complex: 'The composition open in the timeline is saved as a whole. The preview is rendered from its work area.'
   };
 
@@ -1440,6 +1724,7 @@
     if (state.currentCat) sel.value = state.currentCat;
     var cur = String(state.currentCat || '').toLowerCase();
     if (/complex/.test(cur)) setSaveType('complex');
+    else if (/motion/.test(cur)) setSaveType('motion');
     else if (/simple/.test(cur)) setSaveType('simple');
     else setSaveType(state.saveType);
     $('saveName').value = '';
@@ -1618,12 +1903,18 @@
     selPoll.timer = setInterval(pollSelection, 700);
   }
 
+  // icon instead of a written label (the name is in the tooltip); drag the icon left / right to change
   var TEXT_PROPS = [
-    { key: 'fontSize', label: 'Font Size', min: 1, step: 1 },
-    { key: 'tracking', label: 'Letter Spacing', min: -1000, step: 1 },
-    { key: 'leading', label: 'Line Spacing', min: 0, step: 1 },
-    { key: 'x', label: 'Move X', min: -100000, step: 1, move: true, title: 'Left / right (px)' },
-    { key: 'y', label: 'Move Y', min: -100000, step: 1, move: true, title: 'Up / down (px)' }
+    { key: 'fontSize', label: 'Font Size', min: 1, step: 1,
+      icon: '<svg viewBox="0 0 16 16"><path d="M2 4V3h7v1M5.5 3v10M4 13h3"/><path d="M10 8V7.2h4.5V8M12.25 7.2V13M11.2 13h2.1"/></svg>' },
+    { key: 'tracking', label: 'Letter Spacing', min: -1000, step: 1,
+      icon: '<svg viewBox="0 0 16 16"><path d="M3 9l2-6 2 6M3.7 7h2.6M9 9l2-6 2 6M9.7 7h2.6"/><path d="M2.5 13h11M2.5 13l1.5-1.2M2.5 13l1.5 1.2M13.5 13L12 11.8M13.5 13L12 14.2"/></svg>' },
+    { key: 'leading', label: 'Line Spacing', min: 0, step: 1,
+      icon: '<svg viewBox="0 0 16 16"><path d="M7 4h7M7 8h7M7 12h7"/><path d="M3 2.5v11M3 2.5L1.8 4M3 2.5L4.2 4M3 13.5L1.8 12M3 13.5L4.2 12"/></svg>' },
+    { key: 'x', label: 'Move X', min: -100000, step: 1, move: true, title: 'Left / right (px)',
+      icon: '<svg viewBox="0 0 16 16"><path d="M2 8h12M2 8l2.5-2.5M2 8l2.5 2.5M14 8l-2.5-2.5M14 8l-2.5 2.5"/></svg>' },
+    { key: 'y', label: 'Move Y', min: -100000, step: 1, move: true, title: 'Up / down (px)',
+      icon: '<svg viewBox="0 0 16 16"><path d="M8 2v12M8 2L5.5 4.5M8 2l2.5 2.5M8 14l-2.5-2.5M8 14l2.5-2.5"/></svg>' }
   ];
 
   function roundNum(v) { return Math.round(v * 10) / 10; }
@@ -1641,6 +1932,7 @@
       '<textarea spellcheck="false"></textarea><div class="text-props"></div>';
     wrap.querySelector('b').textContent = t.layer;
     wrap.querySelector('span').textContent = '· ' + t.compName;
+    wrap._t = t;
 
     // All calls for this layer run one after another so moves/resets never overlap.
     var chain = Promise.resolve(), flashTimer = null;
@@ -1706,16 +1998,53 @@
     });
     row.appendChild(align.el);
 
+    var color = makeColorField(t.fillColor, function (rgb) {
+      call('setTextProps', { fillColor: rgb });
+    }, function () {
+      call('resetTextProp', 'fillColor', true);
+    });
+    row.appendChild(color.el);
+
     function applyState(s) {
       if (!s) return;
       TEXT_PROPS.forEach(function (def) { fields[def.key].set(fieldValue(def, s)); });
       align.set(s.justification);
+      color.set(s.fillColor);
       if (document.activeElement !== ta) {
         ta.value = lastText = toUi(s.text);
         ta.rows = Math.min(6, ta.value.split('\n').length);
       }
     }
     return wrap;
+  }
+
+  // Fill colour: a swatch that opens the colour picker; changes go to AE while picking (a little throttled)
+  function hexOf(c) {
+    if (!c) return '#ffffff';
+    return '#' + c.slice(0, 3).map(function (v) { return ('0' + Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16)).slice(-2); }).join('');
+  }
+  function makeColorField(value, onChange, onReset) {
+    var box = document.createElement('div');
+    box.className = 'prop color';
+    box.innerHTML = '<button class="swatch" title="Text colour - click to pick"></button>' +
+      '<button class="reset" title="Reset to original">&#x21BA;</button>';
+    var sw = box.querySelector('.swatch'), last = null; // last: the colour in AE, 0..1
+    function show(c) { sw.style.background = hexOf(c); }
+    // the panel's colour picker: the text follows live while picking, Cancel puts the old colour back
+    sw.addEventListener('click', function () {
+      var before = last;
+      window.TLColor.open({
+        title: 'Text colour',
+        color: last,
+        onLive: function (rgb) { show(rgb); onChange(rgb); },
+        onPick: function (rgb) { last = rgb; show(rgb); onChange(rgb); },
+        onCancel: function () { show(before); if (before) onChange(before); }
+      });
+    });
+    box.querySelector('.reset').addEventListener('click', onReset);
+    function set(c) { last = c || null; show(c); }
+    set(value);
+    return { el: box, set: set };
   }
 
   // Paragraph alignment: left / center / right
@@ -1737,7 +2066,7 @@
   function makeAlignField(value, onChange, onReset) {
     var box = document.createElement('div');
     box.className = 'prop align';
-    box.innerHTML = '<span class="label">Paragraph</span><div class="align-btns"></div>' +
+    box.innerHTML = '<div class="align-btns" title="Paragraph alignment"></div>' +
       '<button class="reset" title="Reset to original">&#x21BA;</button>';
     var btns = box.querySelector('.align-btns');
     var current = null;
@@ -1776,8 +2105,8 @@
       '<button class="reset" title="Reset to original">&#x21BA;</button>';
     var label = box.querySelector('.scrub');
     var input = box.querySelector('input');
-    label.textContent = def.label;
-    label.title = (def.title ? def.title + ' - ' : '') + 'Drag left/right to change (Shift: x10)';
+    if (def.icon) { label.innerHTML = def.icon; box.classList.add('has-icon'); } else label.textContent = def.label;
+    box.title = def.label + (def.title ? ' - ' + def.title : '') + ' - drag left / right or up / down to change (Shift: x10), click to type';
     input.step = def.step;
     input.min = def.min;
     input.placeholder = def.key === 'leading' ? 'Auto' : '—';
@@ -1807,15 +2136,24 @@
     input.addEventListener('input', function () { commit(350); });
     input.addEventListener('change', function () { commit(0); });
 
-    // drag the label left/right to change the value, like After Effects
-    label.addEventListener('mousedown', function (e) {
+    // drag anywhere on the field to change the value, like After Effects: right / up = more,
+    // left / down = less. A click on the number without dragging opens it for typing.
+    box.addEventListener('mousedown', function (e) {
+      if (e.button !== 0 || e.target.closest('.reset')) return;
+      if (e.target === input && document.activeElement === input) return; // already typing: normal text editing
       e.preventDefault();
-      var startX = e.clientX, startV = parseFloat(input.value);
+      var startX = e.clientX, startY = e.clientY, startV = parseFloat(input.value), moved = false;
       if (isNaN(startV)) startV = autoStart ? autoStart() : 0;
-      document.body.classList.add('scrubbing');
       function move(ev) {
+        var d = (ev.clientX - startX) - (ev.clientY - startY);
+        if (!moved) {
+          if (Math.abs(ev.clientX - startX) + Math.abs(ev.clientY - startY) < 3) return;
+          moved = true;
+          if (document.activeElement === input) input.blur();
+          document.body.classList.add('scrubbing');
+        }
         var mult = ev.shiftKey ? 10 : 1;
-        var v = Math.max(def.min, roundNum(startV + Math.round((ev.clientX - startX) / 2) * def.step * mult));
+        var v = Math.max(def.min, roundNum(startV + Math.round(d / 2) * def.step * mult));
         input.value = v;
         commit(60);
       }
@@ -1823,7 +2161,9 @@
         document.removeEventListener('mousemove', move);
         document.removeEventListener('mouseup', up);
         document.body.classList.remove('scrubbing');
-        commit(0);
+        if (moved) return commit(0);
+        input.focus();  // a plain click: type a value
+        input.select();
       }
       document.addEventListener('mousemove', move);
       document.addEventListener('mouseup', up);
@@ -1835,16 +2175,35 @@
   /* Wiring                                                              */
   /* ------------------------------------------------------------------ */
 
+  // four tabs, each with its pages (views) in the sub-nav; a tab reopens the page it was left on
+  var GROUPS = { library: ['browse'], animate: ['flow'], layer: ['layer', 'edit'], effects: ['tools'] };
+  var VIEWS = ['browse', 'flow', 'layer', 'edit', 'tools'];
+  function groupOf(view) {
+    for (var g in GROUPS) if (GROUPS[g].indexOf(view) >= 0) return g;
+    return 'library';
+  }
+  function lastPage(group) {
+    var v = null;
+    try { v = localStorage.getItem('tl.page.' + group); } catch (e) {}
+    return GROUPS[group].indexOf(v) >= 0 ? v : GROUPS[group][0];
+  }
+
   function switchTab(tab) {
+    if (VIEWS.indexOf(tab) < 0) tab = 'browse';
+    var group = groupOf(tab);
+    try { localStorage.setItem('tl.page.' + group, tab); localStorage.setItem('tl.group', group); } catch (e) {}
     Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (b) {
+      b.classList.toggle('active', b.getAttribute('data-group') === group);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('.subnav-group'), function (g) {
+      g.hidden = g.getAttribute('data-group') !== group;
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('.subnav button.sub'), function (b) {
       b.classList.toggle('active', b.getAttribute('data-tab') === tab);
     });
-    document.body.setAttribute('data-tab', tab); // switches the accent colour
-    $('view-browse').hidden = tab !== 'browse';
-    $('view-edit').hidden = tab !== 'edit';
-    $('view-flow').hidden = tab !== 'flow';
-    $('view-motion').hidden = tab !== 'motion';
-    $('view-tools').hidden = tab !== 'tools';
+    $('subnav').hidden = group !== 'effects' && GROUPS[group].length < 2; // one page: nothing to choose (effects list their tools there)
+    document.body.setAttribute('data-tab', tab);
+    VIEWS.forEach(function (v) { $('view-' + v).hidden = v !== tab; });
     $('btnSave').hidden = tab !== 'browse'; // saving presets belongs to the library only
     watchSelection(tab === 'edit');
     if (window.TLFlow) window.TLFlow.setVisible(tab === 'flow');
@@ -1866,7 +2225,15 @@
   };
 
   Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (b) {
+    b.addEventListener('click', function () { switchTab(lastPage(b.getAttribute('data-group'))); });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('.subnav button.sub'), function (b) {
     b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab')); });
+  });
+  document.addEventListener('DOMContentLoaded', function () { // reopen where the panel was left (after flow.js / tools.js load)
+    var g = null;
+    try { g = localStorage.getItem('tl.group'); } catch (e) {}
+    switchTab(lastPage(GROUPS[g] ? g : 'library'));
   });
 
   $('search').addEventListener('input', function () {
